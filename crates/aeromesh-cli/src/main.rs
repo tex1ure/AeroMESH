@@ -8,8 +8,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use aeromesh_core::tailscale::TailscaleInspector;
 use aeromesh_engine::{
-    inspect_gguf_file, resolve_model_path, EngineSupervisor, GgufSliceLoader, LayerSliceConfig,
-    PipelineCoordinatorClient, PipelineHttpServer, PipelineWorkerService,
+    inspect_gguf_file, resolve_model_path, validate_stock_rpc_bind, EngineSupervisor,
+    GgufSliceLoader, LayerSliceConfig, PipelineCoordinatorClient, PipelineHttpServer,
+    PipelineWorkerService, StockRpcBindPolicy,
 };
 
 /// GPU layers to request when the caller does not specify `--ngl`.
@@ -88,9 +89,9 @@ enum Commands {
 
     /// Start a worker node (Zero-Weight Pipeline or Supervised CUDA RPC)
     Worker {
-        /// Host IP to bind
-        #[arg(long, default_value = "0.0.0.0")]
-        host: String,
+        /// Host IP to bind (defaults to 0.0.0.0 in authenticated --model pipeline mode, 127.0.0.1 in stock RPC mode)
+        #[arg(long)]
+        host: Option<String>,
 
         /// Port to bind
         #[arg(long, default_value_t = 50052)]
@@ -112,6 +113,14 @@ enum Commands {
         /// Defaults to true; pass `--cache false` to disable.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         cache: bool,
+
+        /// Explicitly opt in to non-loopback unauthenticated stock RPC (requires verified restricted network policy)
+        #[arg(long, default_value_t = false)]
+        allow_insecure_stock_rpc: bool,
+
+        /// Comma-separated allowed peer IPs/CIDRs for stock RPC network policy (no wildcards)
+        #[arg(long)]
+        rpc_allowed_peers: Option<String>,
     },
 
     /// Run the multi-node cluster coordinator (CLI prompt or persistent HTTP server)
@@ -487,22 +496,11 @@ async fn main() -> Result<()> {
             model,
             layers,
             cache,
+            allow_insecure_stock_rpc,
+            rpc_allowed_peers,
         } => {
-            let (final_host, final_port) = if let Some(ref l) = listen {
-                if let Ok(addr) = l.parse::<SocketAddr>() {
-                    (addr.ip().to_string(), addr.port())
-                } else if let Some((h, p)) = l.split_once(':') {
-                    let p_num = p.parse::<u16>().unwrap_or(port);
-                    let h_str = if h.is_empty() { "0.0.0.0" } else { h };
-                    (h_str.to_string(), p_num)
-                } else if let Ok(p_num) = l.parse::<u16>() {
-                    ("0.0.0.0".to_string(), p_num)
-                } else {
-                    (host, port)
-                }
-            } else {
-                (host, port)
-            };
+            let (final_host, final_port) =
+                resolve_worker_bind_addr(host, listen.as_deref(), port, model.is_some());
 
             if let Some(m_path) = model {
                 // Native Zero-Weight Pipeline Worker Mode
@@ -535,6 +533,20 @@ async fn main() -> Result<()> {
                 )?;
                 service.run_server(&final_host, final_port).await?;
             } else {
+                // Stock ggml-rpc-server has no authentication; validate trusted bind & policy BEFORE priming or spawning.
+                let rpc_policy = StockRpcBindPolicy::from_system(
+                    final_port,
+                    allow_insecure_stock_rpc,
+                    rpc_allowed_peers.as_deref(),
+                )?;
+                let validated_ip = validate_stock_rpc_bind(&final_host, final_port, &rpc_policy)?;
+                let safe_bind_host = validated_ip.to_string();
+
+                warn!(
+                    bind = %format!("{}:{}", safe_bind_host, final_port),
+                    "Running unauthenticated stock CUDA RPC worker mode. Prefer authenticated Zero-Weight Pipeline mode (`aeromesh worker --model <model.gguf>`) for remote workers."
+                );
+
                 // Auto-prime local disk cache from SSD if model is present on disk
                 if cache {
                     if let Ok(m_path) = resolve_model_path::<&str>(None) {
@@ -551,15 +563,20 @@ async fn main() -> Result<()> {
                 // Supervised CUDA RPC Backend Worker
                 info!(
                     "🛡️ Starting AeroMesh Worker Daemon on {}:{} (cache: {})",
-                    final_host, final_port, cache
+                    safe_bind_host, final_port, cache
                 );
                 let mut supervisor = EngineSupervisor::new(&current_dir)?;
-                supervisor.spawn_rpc_worker(&final_host, final_port, cache)?;
+                supervisor.spawn_rpc_worker_with_policy(
+                    &safe_bind_host,
+                    final_port,
+                    cache,
+                    &rpc_policy,
+                )?;
 
                 println!("\n========================================================");
                 println!("   AEROMESH CUDA RPC WORKER RUNNING");
                 println!("========================================================");
-                println!("  Bound Address:  {}:{}", final_host, final_port);
+                println!("  Bound Address:  {}:{}", safe_bind_host, final_port);
                 println!("  Protection:     Windows Job Object Active (Leak-Proof VRAM)");
                 println!(
                     "  Tensor Caching: {}",
@@ -1086,4 +1103,65 @@ fn parse_layer_range(s: &str, total_layers: usize) -> Result<LayerSliceConfig> {
         );
     }
     LayerSliceConfig::new(start, clamped_end, total_layers)
+}
+
+/// Resolves worker bind `(host, port)`: authenticated `--model` pipeline mode defaults
+/// omitted hosts to `0.0.0.0`, while unauthenticated stock RPC defaults to `127.0.0.1`.
+fn resolve_worker_bind_addr(
+    host: Option<String>,
+    listen: Option<&str>,
+    port: u16,
+    has_model: bool,
+) -> (String, u16) {
+    let default_host = if has_model { "0.0.0.0" } else { "127.0.0.1" };
+    let base_host = host.unwrap_or_else(|| default_host.to_string());
+    if let Some(l) = listen {
+        if let Ok(addr) = l.parse::<SocketAddr>() {
+            return (addr.ip().to_string(), addr.port());
+        } else if let Some((h, p)) = l.split_once(':') {
+            let p_num = p.parse::<u16>().unwrap_or(port);
+            let h_str = if h.trim().is_empty() {
+                default_host
+            } else {
+                h.trim()
+            };
+            return (h_str.to_string(), p_num);
+        } else if let Ok(p_num) = l.parse::<u16>() {
+            return (default_host.to_string(), p_num);
+        }
+    }
+    (base_host, port)
+}
+
+#[cfg(test)]
+mod worker_bind_tests {
+    use super::*;
+    use aeromesh_engine::{validate_stock_rpc_bind, StockRpcBindPolicy};
+
+    #[test]
+    fn omitted_worker_host_defaults_to_loopback_for_stock_rpc() {
+        let (h_stock, p_stock) = resolve_worker_bind_addr(None, None, 50052, false);
+        assert_eq!(h_stock, "127.0.0.1");
+        assert_eq!(p_stock, 50052);
+        assert!(validate_stock_rpc_bind(&h_stock, p_stock, &StockRpcBindPolicy::default()).is_ok());
+
+        let (h_listen, p_listen) = resolve_worker_bind_addr(None, Some(":50099"), 50052, false);
+        assert_eq!(h_listen, "127.0.0.1");
+        assert_eq!(p_listen, 50099);
+
+        let (h_pipe, p_pipe) = resolve_worker_bind_addr(None, None, 50052, true);
+        assert_eq!(h_pipe, "0.0.0.0");
+        assert_eq!(p_pipe, 50052);
+    }
+
+    #[test]
+    fn explicit_wildcard_host_rejected_for_stock_rpc() {
+        let (h_explicit, p_explicit) =
+            resolve_worker_bind_addr(Some("0.0.0.0".to_string()), None, 50052, false);
+        assert_eq!(h_explicit, "0.0.0.0");
+        assert!(
+            validate_stock_rpc_bind(&h_explicit, p_explicit, &StockRpcBindPolicy::default())
+                .is_err()
+        );
+    }
 }

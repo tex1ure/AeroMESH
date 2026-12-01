@@ -14,6 +14,9 @@
 #   -Peers "<ip:port>" Comma-separated worker endpoints (coordinator / all)
 #   -Port <n>          Worker TCP port, or API port for coordinator/all
 #   -Mode pipeline|rpc pipeline = zero-weight activation streaming (default)
+#   -BindHost <ip>     Explicit bind IP for stock RPC mode (defaults to 127.0.0.1)
+#   -AllowInsecureStockRpc  Opt-in for non-loopback unauthenticated stock RPC
+#   -RpcAllowedPeers <cidrs> Allowed peer IPs/CIDRs for stock RPC (no wildcards)
 #   -InstallDiffusion  Opt-in to download optional sd-cli.exe / diffusion weights
 #   -ScanSubnet        Opt-in to sweep the local /24 LAN subnet for workers
 #   -NoUI              Do not start the Python web gateway
@@ -42,6 +45,15 @@ param (
 
     [Parameter(Mandatory = $false)]
     [int]$Port = 0,
+
+    [Parameter(Mandatory = $false)]
+    [string]$BindHost = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$AllowInsecureStockRpc,
+
+    [Parameter(Mandatory = $false)]
+    [string]$RpcAllowedPeers = "",
 
     [Parameter(Mandatory = $false)]
     [switch]$InstallDiffusion,
@@ -479,6 +491,214 @@ function Get-TailscaleIPv4 {
     return "127.0.0.1"
 }
 
+function Test-IsTailscaleAddress {
+    param([System.Net.IPAddress]$Address)
+    if ($Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $b = $Address.GetAddressBytes()
+        return ($b[0] -eq 100 -and (($b[1] -band 0xC0) -eq 64))
+    }
+    if ($Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+        $s = $Address.ToString().ToLowerInvariant()
+        return $s.StartsWith("fd7a:115c:a1e0:")
+    }
+    return $false
+}
+
+function Test-IsPrivateOrOverlayAddress {
+    param([System.Net.IPAddress]$Address)
+    if (Test-IsTailscaleAddress -Address $Address) { return $true }
+    if ($Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $b = $Address.GetAddressBytes()
+        if ($b[0] -eq 10) { return $true }
+        if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return $true }
+        if ($b[0] -eq 192 -and $b[1] -eq 168) { return $true }
+        return $false
+    }
+    if ($Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+        $b = $Address.GetAddressBytes()
+        return (($b[0] -band 0xFE) -eq 0xFC)
+    }
+    return $false
+}
+
+function Resolve-StockRpcAllowedPeers {
+    param([string]$RawPeers)
+    if ([string]::IsNullOrWhiteSpace($RawPeers)) { return @() }
+    $peers = @()
+    foreach ($part in ($RawPeers -split ",")) {
+        $tok = $part.Trim()
+        if (-not $tok) { continue }
+        $lower = $tok.ToLowerInvariant()
+        if ($lower -in @("*", "any", "internet", "localsubnet", "local", "0.0.0.0", "0.0.0.0/0", "::", "::/0")) {
+            throw "Stock RPC allowed peer entry '$tok' is a wildcard; specify concrete peer IPs or CIDRs."
+        }
+        $ipPart = $tok
+        if ($tok.Contains("/")) {
+            $split = $tok.Split("/", 2)
+            $ipPart = $split[0].Trim()
+            [int]$prefix = 0
+            if (-not [int]::TryParse($split[1].Trim(), [ref]$prefix) -or $prefix -le 0) {
+                throw "Disallowed broad or invalid CIDR prefix in '$tok'."
+            }
+        }
+        [System.Net.IPAddress]$parsed = $null
+        if (-not [System.Net.IPAddress]::TryParse($ipPart, [ref]$parsed)) {
+            throw "Invalid IP address in stock RPC allowed peers: '$tok'."
+        }
+        if ($parsed.Equals([System.Net.IPAddress]::Any) -or $parsed.Equals([System.Net.IPAddress]::IPv6Any)) {
+            throw "Unspecified IP '$tok' cannot be used as a stock RPC allowed peer."
+        }
+        $peers += $tok
+    }
+    return $peers
+}
+
+function Test-NetshPortMatch {
+    param([string]$Spec, [int]$TargetPort)
+    $s = ($Spec | Out-String).Trim()
+    if (-not $s -or $s.Equals("Any", [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    foreach ($part in ($s -split ",")) {
+        $p = $part.Trim()
+        if ($p -match '^(\d+)-(\d+)$') {
+            $a = [int]$matches[1]; $b = [int]$matches[2]
+            if ($TargetPort -ge $a -and $TargetPort -le $b) { return $true }
+        } elseif ($p -match '^\d+$' -and ([int]$p -eq $TargetPort)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function ConvertFrom-NetshFirewallOutput {
+    param([string]$NetshOutput, [int]$TargetPort)
+    if ([string]::IsNullOrWhiteSpace($NetshOutput)) { return "Unknown" }
+
+    $rules = @()
+    $cur = $null
+    foreach ($line in ($NetshOutput -split "`r?`n")) {
+        $t = $line.Trim()
+        if (-not $t) {
+            if ($cur) { $rules += $cur; $cur = $null }
+            continue
+        }
+        $idx = $t.IndexOf(":")
+        if ($idx -le 0) { continue }
+        $k = $t.Substring(0, $idx).Trim()
+        $v = $t.Substring($idx + 1).Trim()
+        if ($k -eq "Rule Name") {
+            if ($cur) { $rules += $cur }
+            $cur = @{ Enabled = $false; In = $false; Allow = $false; Proto = $false; LocalPort = ""; RemoteIP = ""; Program = "" }
+        } elseif ($cur) {
+            switch ($k) {
+                "Enabled"   { $cur.Enabled = $v.Equals("Yes", [System.StringComparison]::OrdinalIgnoreCase) }
+                "Direction" { $cur.In = $v.Equals("In", [System.StringComparison]::OrdinalIgnoreCase) }
+                "Action"    { $cur.Allow = $v.Equals("Allow", [System.StringComparison]::OrdinalIgnoreCase) }
+                "Protocol"  { $cur.Proto = ($v -match '^(TCP|Any|6)$') }
+                "LocalPort" { $cur.LocalPort = $v }
+                "RemoteIP"  { $cur.RemoteIP = $v }
+                "Program"   { $cur.Program = $v.ToLowerInvariant() }
+            }
+        }
+    }
+    if ($cur) { $rules += $cur }
+    if ($rules.Count -eq 0) { return "Unknown" }
+
+    $hasScoped = $false
+    foreach ($r in $rules) {
+        if (-not ($r.Enabled -and $r.In -and $r.Allow -and $r.Proto)) { continue }
+        $isRpcBin = ($r.Program -like "*ggml-rpc-server*" -or $r.Program -like "*aeromesh*")
+        $portAny = ([string]::IsNullOrWhiteSpace($r.LocalPort) -or $r.LocalPort.Equals("Any", [System.StringComparison]::OrdinalIgnoreCase))
+        $covers = if ($portAny) { $isRpcBin } else { Test-NetshPortMatch -Spec $r.LocalPort -TargetPort $TargetPort }
+        if (-not $covers) { continue }
+
+        $broad = $false
+        if ([string]::IsNullOrWhiteSpace($r.RemoteIP)) {
+            $broad = $true
+        } else {
+            foreach ($tok in ($r.RemoteIP -split ",")) {
+                $tl = $tok.Trim().ToLowerInvariant()
+                if ($tl -in @("any", "*", "internet", "localsubnet", "0.0.0.0/0", "::/0", "0.0.0.0-255.255.255.255")) {
+                    $broad = $true
+                    break
+                }
+            }
+        }
+        if ($broad) { return "BroadAllowExposed" }
+        $hasScoped = $true
+    }
+    if ($hasScoped) { return "RestrictedScopedAllow" }
+    return "NoBroadAllow"
+}
+
+function Get-StockRpcFirewallStatus {
+    param([int]$TargetPort)
+    $r = Invoke-Native -Command "netsh" -Arguments @("advfirewall", "firewall", "show", "rule", "name=all", "dir=in", "verbose") -IgnoreErrors
+    if (-not $r.Ok) { return "Unknown" }
+    return ConvertFrom-NetshFirewallOutput -NetshOutput $r.Output -TargetPort $TargetPort
+}
+
+function Resolve-StockRpcBind {
+    param(
+        [string]$RequestedBind = "",
+        [int]$Port = 50052,
+        [switch]$AllowRemote,
+        [string]$AllowedPeersRaw = "",
+        [string]$ActiveTailscaleIP = "",
+        [string]$FirewallStatus = ""
+    )
+
+    $candidate = if ([string]::IsNullOrWhiteSpace($RequestedBind)) { "127.0.0.1" } else { $RequestedBind.Trim() }
+    if ($candidate.Equals("localhost", [System.StringComparison]::OrdinalIgnoreCase)) { $candidate = "127.0.0.1" }
+    if ($candidate.StartsWith("[") -and $candidate.EndsWith("]")) { $candidate = $candidate.Substring(1, $candidate.Length - 2) }
+
+    [System.Net.IPAddress]$ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($candidate, [ref]$ip)) {
+        throw "Stock ggml-rpc-server bind '$RequestedBind' is not an explicit IP address. Use 127.0.0.1 or switch to authenticated -Mode pipeline."
+    }
+    if ($ip.Equals([System.Net.IPAddress]::Any) -or $ip.Equals([System.Net.IPAddress]::IPv6Any)) {
+        throw "Refusing to bind unauthenticated stock ggml-rpc-server to wildcard address '$candidate'. Prefer authenticated -Mode pipeline, or bind explicitly to 127.0.0.1."
+    }
+    if ([System.Net.IPAddress]::IsLoopback($ip)) {
+        return $ip.ToString()
+    }
+
+    $optedIn = $AllowRemote -or ($env:AEROMESH_ALLOW_UNAUTHENTICATED_STOCK_RPC -match '^(?i:1|true|yes)$')
+    if (-not $optedIn) {
+        throw "Refusing remote unauthenticated stock ggml-rpc-server bind '$($ip.ToString()):$Port'. Prefer authenticated -Mode pipeline, or pass -AllowInsecureStockRpc with -RpcAllowedPeers and verified restricted network policy."
+    }
+
+    $peersSource = if (-not [string]::IsNullOrWhiteSpace($AllowedPeersRaw)) { $AllowedPeersRaw } else { $env:AEROMESH_STOCK_RPC_ALLOWED_PEERS }
+    $peers = Resolve-StockRpcAllowedPeers -RawPeers $peersSource
+    if ($peers.Count -eq 0) {
+        throw "Refusing remote stock ggml-rpc-server bind '$($ip.ToString()):$Port': specify concrete peer IPs/CIDRs via -RpcAllowedPeers or AEROMESH_STOCK_RPC_ALLOWED_PEERS."
+    }
+
+    $fw = if ($FirewallStatus) { $FirewallStatus } else { Get-StockRpcFirewallStatus -TargetPort $Port }
+    if ($fw -eq "BroadAllowExposed") {
+        throw "Refusing remote stock ggml-rpc-server bind '$($ip.ToString()):$Port': Windows Firewall exposes port $Port with RemoteIP=Any."
+    }
+
+    $ipStr = $ip.ToString()
+    if (Test-IsTailscaleAddress -Address $ip) {
+        $tsIP = if ($ActiveTailscaleIP) { $ActiveTailscaleIP } else { Get-TailscaleIPv4 }
+        if ($ipStr -ne $tsIP -or $tsIP -eq "127.0.0.1") {
+            throw "Refusing remote stock ggml-rpc-server bind: '$ipStr' is not this node's active Tailscale IP ($tsIP)."
+        }
+        if ($fw -notin @("NoBroadAllow", "RestrictedScopedAllow")) {
+            throw "Refusing remote stock ggml-rpc-server bind '$ipStr`:$Port': host firewall policy could not be verified restricted (status=$fw)."
+        }
+        return $ipStr
+    }
+
+    if (-not (Test-IsPrivateOrOverlayAddress -Address $ip)) {
+        throw "Refusing unauthenticated stock ggml-rpc-server bind to public/routable address '$ipStr'."
+    }
+    if ($fw -ne "RestrictedScopedAllow") {
+        throw "Refusing remote stock ggml-rpc-server bind on LAN IP '$ipStr`:$Port': verified scoped Windows Firewall inbound rule (RemoteIP restricted) is required (status=$fw)."
+    }
+    return $ipStr
+}
+
 function Open-DesktopApp {
     param([string]$Url)
     $edgePath = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
@@ -655,6 +875,16 @@ if ($Layers) { $layerArgs = @("--layers", $Layers) }
 if ($Role -eq "worker") {
     $workerPort = if ($Port -gt 0) { $Port } else { $script:DefaultWorkerPort }
 
+    $rpcBindHost = ""
+    if ($Mode -eq "rpc") {
+        $rpcBindHost = Resolve-StockRpcBind `
+            -RequestedBind $BindHost `
+            -Port $workerPort `
+            -AllowRemote:$AllowInsecureStockRpc `
+            -AllowedPeersRaw $RpcAllowedPeers `
+            -ActiveTailscaleIP $localTailscaleIP
+    }
+
     Stop-PortConflict @($workerPort)
 
     Write-Host ""
@@ -664,16 +894,20 @@ if ($Role -eq "worker") {
     Write-Host "  Layers:  $(if ($Layers) { $Layers } else { 'upper half (auto)' })" -ForegroundColor Gray
     Write-Host "  Mode:    $($Mode.ToUpper())" -ForegroundColor Cyan
     if ($Mode -eq "rpc") {
+        Write-Host "  Bind:    $rpcBindHost (stock RPC; prefer -Mode pipeline for authenticated remote mesh)" -ForegroundColor Yellow
         Write-Host "  RPC cache: primed from local SSD (see 'aeromesh prime-cache')" -ForegroundColor Yellow
     }
     Write-Host ""
 
     if ($Mode -eq "rpc") {
         $rpcServerExe = Join-Path $PSScriptRoot "bin\ggml-rpc-server.exe"
-        if (Test-Path $rpcServerExe) {
-            & $rpcServerExe -H 0.0.0.0 -p $workerPort -c
-        } elseif ($exe) {
-            & $exe worker --port $workerPort
+        if ($exe) {
+            $workerRpcArgs = @("worker", "--host", $rpcBindHost, "--port", "$workerPort")
+            if ($AllowInsecureStockRpc) { $workerRpcArgs += "--allow-insecure-stock-rpc" }
+            if ($RpcAllowedPeers) { $workerRpcArgs += @("--rpc-allowed-peers", $RpcAllowedPeers) }
+            & $exe @workerRpcArgs
+        } elseif (Test-Path $rpcServerExe) {
+            & $rpcServerExe -H $rpcBindHost -p $workerPort -c
         } else {
             Write-Host "  [-] Neither bin\ggml-rpc-server.exe nor aeromesh.exe is available." -ForegroundColor Red
             exit 1

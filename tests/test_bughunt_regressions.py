@@ -7,7 +7,9 @@ import ast
 import json
 import os
 import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 
@@ -313,6 +315,135 @@ class TestStaticCodebaseInvariants(unittest.TestCase):
                 re.search(r"\b(?:window\.)?(?:alert|confirm)\s*\(", src),
                 f"Blocking alert()/confirm() found in {rel}",
             )
+
+    def test_stock_rpc_mode_enforces_trusted_bind_and_network_policy(self):
+        start_ps1 = self._read("start.ps1")
+        self.assertNotIn("-H 0.0.0.0", start_ps1)
+        self.assertIn("Resolve-StockRpcBind", start_ps1)
+
+        cli_src = self._read("crates/aeromesh-cli/src/main.rs")
+        self.assertIn("resolve_worker_bind_addr", cli_src)
+        self.assertIn("validate_stock_rpc_bind", cli_src)
+        self.assertIn("spawn_rpc_worker_with_policy", cli_src)
+        self.assertNotRegex(
+            cli_src,
+            r'Worker\s*\{[\s\S]*?#\[arg\(long,\s*default_value\s*=\s*"0\.0\.0\.0"\)\]\s*host:',
+        )
+
+        proc_src = self._read("crates/aeromesh-engine/src/process.rs")
+        self.assertIn("pub fn validate_stock_rpc_bind(", proc_src)
+        self.assertIn("validate_stock_rpc_bind(host, port, policy)", proc_src)
+
+
+class TestStockRpcPowerShellPolicy(unittest.TestCase):
+    def _run_ps_policy(self, body: str) -> subprocess.CompletedProcess:
+        ps = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not ps:
+            self.skipTest("PowerShell not available")
+        start_ps1 = os.path.join(REPO_ROOT, "start.ps1").replace("'", "''")
+        script = f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{start_ps1}', [ref]$tokens, [ref]$errors)
+if ($errors -and $errors.Count -gt 0) {{
+    throw "PowerShell parse errors: $($errors | Out-String)"
+}}
+$wanted = @(
+    'Test-IsTailscaleAddress',
+    'Test-IsPrivateOrOverlayAddress',
+    'Resolve-StockRpcAllowedPeers',
+    'Test-NetshPortMatch',
+    'ConvertFrom-NetshFirewallOutput',
+    'Resolve-StockRpcBind'
+)
+foreach ($fn in $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($wanted -contains $n.Name) }}, $true)) {{
+    Invoke-Expression $fn.Extent.Text
+}}
+{body}
+"""
+        return subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def test_powershell_stock_rpc_policy_enforces_explicit_bind_and_restrictions(self):
+        probe = r"""
+$def = Resolve-StockRpcBind -RequestedBind "" -Port 50052
+if ($def -ne "127.0.0.1") { throw "Expected 127.0.0.1 default, got $def" }
+
+$loop6 = Resolve-StockRpcBind -RequestedBind "::1" -Port 50052
+if ($loop6 -ne "::1") { throw "Expected ::1, got $loop6" }
+
+foreach ($bad in @("0.0.0.0", "::", "[::]", "*", "worker.local")) {
+    $threw = $false
+    try { Resolve-StockRpcBind -RequestedBind $bad -Port 50052 -AllowRemote -AllowedPeersRaw "100.64.0.10" -ActiveTailscaleIP "100.88.10.5" -FirewallStatus "RestrictedScopedAllow" | Out-Null } catch { $threw = $true }
+    if (-not $threw) { throw "Wildcard/hostname '$bad' must be rejected" }
+}
+
+# Unauthenticated remote opt-in missing -> fail
+$threw = $false
+try { Resolve-StockRpcBind -RequestedBind "100.88.10.5" -Port 50052 -AllowedPeersRaw "100.64.0.10" -ActiveTailscaleIP "100.88.10.5" -FirewallStatus "NoBroadAllow" | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw "Missing -AllowRemote must be rejected" }
+
+# Wildcard allowed peers -> fail
+foreach ($badPeer in @("", "*", "0.0.0.0/0", "::/0", "LocalSubnet")) {
+    $threw = $false
+    try { Resolve-StockRpcBind -RequestedBind "100.88.10.5" -Port 50052 -AllowRemote -AllowedPeersRaw $badPeer -ActiveTailscaleIP "100.88.10.5" -FirewallStatus "NoBroadAllow" | Out-Null } catch { $threw = $true }
+    if (-not $threw) { throw "Wildcard peer '$badPeer' must be rejected" }
+}
+
+# Broad firewall rule -> fail even on Tailscale
+$broadFw = @"
+Rule Name: Broad RPC
+Enabled: Yes
+Direction: In
+RemoteIP: Any
+Protocol: TCP
+LocalPort: 50052
+Action: Allow
+"@
+$broadStatus = ConvertFrom-NetshFirewallOutput -NetshOutput $broadFw -TargetPort 50052
+if ($broadStatus -ne "BroadAllowExposed") { throw "Expected BroadAllowExposed, got $broadStatus" }
+$threw = $false
+try { Resolve-StockRpcBind -RequestedBind "100.88.10.5" -Port 50052 -AllowRemote -AllowedPeersRaw "100.64.0.10" -ActiveTailscaleIP "100.88.10.5" -FirewallStatus $broadStatus | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw "BroadAllowExposed must fail closed" }
+
+# Tailscale verified + NoBroadAllow + explicit peer -> pass
+$tsOk = Resolve-StockRpcBind -RequestedBind "100.88.10.5" -Port 50052 -AllowRemote -AllowedPeersRaw "100.64.0.10" -ActiveTailscaleIP "100.88.10.5" -FirewallStatus "NoBroadAllow"
+if ($tsOk -ne "100.88.10.5") { throw "Expected 100.88.10.5, got $tsOk" }
+
+# Private LAN without scoped firewall rule -> fail; with scoped rule -> pass
+$threw = $false
+try { Resolve-StockRpcBind -RequestedBind "192.168.1.20" -Port 50052 -AllowRemote -AllowedPeersRaw "192.168.1.50" -FirewallStatus "NoBroadAllow" | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw "LAN IP without scoped firewall rule must fail closed" }
+
+$scopedFw = @"
+Rule Name: Scoped RPC
+Enabled: Yes
+Direction: In
+RemoteIP: 192.168.1.50/32
+Protocol: TCP
+LocalPort: 50052
+Action: Allow
+"@
+$scopedStatus = ConvertFrom-NetshFirewallOutput -NetshOutput $scopedFw -TargetPort 50052
+if ($scopedStatus -ne "RestrictedScopedAllow") { throw "Expected RestrictedScopedAllow, got $scopedStatus" }
+$lanOk = Resolve-StockRpcBind -RequestedBind "192.168.1.20" -Port 50052 -AllowRemote -AllowedPeersRaw "192.168.1.50" -FirewallStatus $scopedStatus
+if ($lanOk -ne "192.168.1.20") { throw "Expected 192.168.1.20, got $lanOk" }
+
+# Public IP always rejected
+$threw = $false
+try { Resolve-StockRpcBind -RequestedBind "8.8.8.8" -Port 50052 -AllowRemote -AllowedPeersRaw "192.168.1.50" -FirewallStatus "RestrictedScopedAllow" | Out-Null } catch { $threw = $true }
+if (-not $threw) { throw "Public IP must be rejected" }
+
+Write-Output "POWERSHELL_STOCK_RPC_POLICY_OK"
+"""
+        res = self._run_ps_policy(probe)
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
+        self.assertIn("POWERSHELL_STOCK_RPC_POLICY_OK", res.stdout)
 
 
 if __name__ == "__main__":
