@@ -14,7 +14,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,9 +68,95 @@ pub struct ActivePairSession {
     pub shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ManagedWorkerRotationOutcome {
+    pub worker_id: String,
+    pub role: String,
+    pub method: String,
+    pub revoked_sessions: usize,
+    pub verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub trait ManagedWorkerCoordinator: Send + Sync {
+    fn coordinate_rotation<'a>(
+        &'a self,
+        new_secret: &'a str,
+        new_epoch: u64,
+    ) -> Pin<Box<dyn Future<Output = Vec<ManagedWorkerRotationOutcome>> + Send + 'a>>;
+}
+
+#[derive(Clone)]
 pub struct PairingState {
     pub session: Arc<Mutex<Option<ActivePairSession>>>,
+    pub key_epoch: Arc<AtomicU64>,
+    pub rotation_lock: Arc<tokio::sync::Mutex<()>>,
+    pub coordinator: Option<Arc<dyn ManagedWorkerCoordinator>>,
+}
+
+impl Default for PairingState {
+    fn default() -> Self {
+        let initial_epoch = env::var("AEROMESH_KEY_EPOCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&e| e > 0)
+            .unwrap_or(1);
+        Self {
+            session: Arc::new(Mutex::new(None)),
+            key_epoch: Arc::new(AtomicU64::new(initial_epoch)),
+            rotation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            coordinator: None,
+        }
+    }
+}
+
+/// Calls a managed engine process's loopback `/internal/rotate-cluster-key`
+/// endpoint using the per-spawn supervisor control token.
+pub async fn dispatch_supervisor_rotation(
+    control_url: &str,
+    supervisor_token: &str,
+    new_secret: &str,
+    drain_timeout_ms: u64,
+) -> Result<(u64, usize), String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_millis(drain_timeout_ms + 1500))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("Failed to build rotation HTTP client: {}", e))?;
+
+    let resp = client
+        .post(control_url)
+        .header("X-AeroMesh-Supervisor-Token", supervisor_token)
+        .json(&json!({
+            "new_secret": new_secret,
+            "drain_timeout_ms": drain_timeout_ms,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Rotation control request failed: {}", e))?;
+
+    let status = resp.status();
+    let payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid rotation control response JSON: {}", e))?;
+
+    if !status.is_success() || payload.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = payload
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        return Err(format!("Control endpoint rejected rotation ({}): {}", status, err));
+    }
+
+    let epoch = payload.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+    let revoked_sessions = payload
+        .get("revoked_sessions")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    Ok((epoch, revoked_sessions))
 }
 
 fn now_unix_secs() -> u64 {
@@ -1312,6 +1400,8 @@ pub async fn get_pair_discover() -> impl IntoResponse {
 }
 
 pub async fn post_pair_rotate_secret(State(state): State<PairingState>) -> impl IntoResponse {
+    let _rot_guard = state.rotation_lock.lock().await;
+
     // Close any active pairing session first so old code cannot leak the new secret
     if let Ok(mut guard) = state.session.lock() {
         if let Some(prev) = guard.take() {
@@ -1325,18 +1415,51 @@ pub async fn post_pair_rotate_secret(State(state): State<PairingState>) -> impl 
     }
 
     let new_secret = hex::encode(random_bytes::<32>());
+    let new_epoch = state.key_epoch.fetch_add(1, Ordering::SeqCst) + 1;
     if let Err(e) = aeromesh_core::upsert_env_var("AEROMESH_WORKER_SECRET", &new_secret) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": format!("Failed to rotate cluster secret: {}", e)})),
+            Json(json!({"status": "failed", "detail": format!("Failed to rotate cluster secret: {}", e)})),
         );
     }
+    let _ = aeromesh_core::upsert_env_var("AEROMESH_KEY_EPOCH", &new_epoch.to_string());
+
+    let managed_workers = if let Some(ref coord) = state.coordinator {
+        coord.coordinate_rotation(&new_secret, new_epoch).await
+    } else {
+        Vec::new()
+    };
+
+    let unmanaged_peers: Vec<String> = load_paired_peers()
+        .into_iter()
+        .map(|p| {
+            if !p.id.trim().is_empty() {
+                p.id
+            } else if !p.node_name.trim().is_empty() {
+                p.node_name
+            } else {
+                p.worker_endpoint
+            }
+        })
+        .collect();
+
+    let any_failed = managed_workers.iter().any(|w| !w.verified);
+    let (http_status, status_str) = if any_failed {
+        (StatusCode::INTERNAL_SERVER_ERROR, "failed")
+    } else if !unmanaged_peers.is_empty() {
+        (StatusCode::OK, "partial_manual_action_required")
+    } else {
+        (StatusCode::OK, "completed")
+    };
 
     (
-        StatusCode::OK,
+        http_status,
         Json(json!({
-            "status": "rotated",
+            "status": status_str,
+            "key_epoch": new_epoch,
             "cluster_fingerprint": secret_fingerprint(&new_secret),
+            "managed_workers": managed_workers,
+            "unmanaged_peers_requiring_rejoin": unmanaged_peers,
             "pair_status": build_pair_status_payload(&state)
         })),
     )
@@ -1356,4 +1479,84 @@ pub async fn post_pair_remove(
         StatusCode::OK,
         Json(json!({"status": "removed", "pair_status": build_pair_status_payload(&state)})),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    struct MockCoordinator {
+        outcomes: Vec<ManagedWorkerRotationOutcome>,
+    }
+
+    impl ManagedWorkerCoordinator for MockCoordinator {
+        fn coordinate_rotation<'a>(
+            &'a self,
+            _new_secret: &'a str,
+            _new_epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Vec<ManagedWorkerRotationOutcome>> + Send + 'a>> {
+            let out = self.outcomes.clone();
+            Box::pin(async move { out })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rotate_secret_reports_failure_when_managed_worker_unverified() {
+        let tmp = std::env::temp_dir().join(format!("aeromesh_pair_rot_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::env::set_var("AEROMESH_DATA_DIR", &tmp);
+
+        let fail_state = PairingState {
+            coordinator: Some(Arc::new(MockCoordinator {
+                outcomes: vec![ManagedWorkerRotationOutcome {
+                    worker_id: "desktop-local-0".to_string(),
+                    role: "worker".to_string(),
+                    method: "failed_revocation".to_string(),
+                    revoked_sessions: 0,
+                    verified: false,
+                    error: Some("control timed out".to_string()),
+                }],
+            })),
+            ..Default::default()
+        };
+
+        let resp = post_pair_rotate_secret(State(fail_state))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["status"], "failed");
+        assert_eq!(val["managed_workers"][0]["verified"], false);
+
+        let ok_state = PairingState {
+            coordinator: Some(Arc::new(MockCoordinator {
+                outcomes: vec![ManagedWorkerRotationOutcome {
+                    worker_id: "desktop-local-0".to_string(),
+                    role: "all".to_string(),
+                    method: "live_reload".to_string(),
+                    revoked_sessions: 2,
+                    verified: true,
+                    error: None,
+                }],
+            })),
+            ..Default::default()
+        };
+
+        let ok_resp = post_pair_rotate_secret(State(ok_state))
+            .await
+            .into_response();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let ok_val: Value = serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_val["status"], "completed");
+        assert_eq!(ok_val["managed_workers"][0]["revoked_sessions"], 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

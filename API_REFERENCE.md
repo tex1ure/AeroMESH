@@ -235,8 +235,22 @@ Hosted by the FastAPI gateway (`:7860`) to securely pair two or more machines ov
 | `POST` | `/api/cluster/pair/stop` | Immediately closes the active `:50053` pairing listener. |
 | `GET` | `/api/cluster/pair/discover` | Probes Wi-Fi LAN and Tailscale peers for active `:50053` pairing hosts. |
 | `POST` | `/api/cluster/pair/join` | Connects to a host using `invite_code` (or `host` + `pin`), authenticates and decrypts `AEROMESH_WORKER_SECRET`, persists it to `.env`, and exchanges GPU/model inventories. |
-| `POST` | `/api/cluster/pair/rotate` | Generates a fresh 256-bit `AEROMESH_WORKER_SECRET` and marks older peers as needing re-pairing. |
+| `POST` | `/api/cluster/pair/rotate` | Atomically rotates `AEROMESH_WORKER_SECRET`, increments `key_epoch`, revokes active local sync and managed-worker sessions synchronously (restarting unresponsive managed children or failing HTTP `500`), and returns per-worker revocation state plus `unmanaged_peers_requiring_rejoin`. |
 | `POST` | `/api/cluster/pair/remove` | Removes a saved peer (`{"id": "..."}`) from the local paired-node registry. |
+
+### Example: Rotate Cluster Key (`POST /api/cluster/pair/rotate`)
+```json
+{
+  "status": "completed | partial_manual_action_required | failed",
+  "key_epoch": 4,
+  "cluster_fingerprint": "KEY-A4F1-90C2",
+  "managed_workers": [
+    { "worker_id": "local-0", "method": "live_reload", "revoked_sessions": 2, "verified": true }
+  ],
+  "unmanaged_peers_requiring_rejoin": ["peer-remote-1"]
+}
+```
+Returns HTTP `200` when all supervisor-managed workers confirm revocation (`completed`, or `partial_manual_action_required` when standalone remote peers exist), and HTTP `500` (`status: "failed"`) if any managed child failed live reload and fallback termination/respawn.
 
 ### Example: Join a Pairing Session
 ```json

@@ -334,6 +334,27 @@ class TestStaticCodebaseInvariants(unittest.TestCase):
         self.assertIn("pub fn validate_stock_rpc_bind(", proc_src)
         self.assertIn("validate_stock_rpc_bind(host, port, policy)", proc_src)
 
+    def test_key_rotation_coordination_and_live_revocation_invariants(self):
+        sc_src = self._read("crates/aeromesh-core/src/secure_channel.rs")
+        self.assertIn("pub struct ClusterKeyState", sc_src)
+        self.assertIn("pub async fn rotate_and_drain", sc_src)
+
+        pipe_src = self._read("crates/aeromesh-engine/src/pipeline.rs")
+        self.assertIn("accept_with_key_state", pipe_src)
+        self.assertIn("read_activation_with_epoch", pipe_src)
+        self.assertIn("execute_supervisor_rotation", pipe_src)
+
+        srv_src = self._read("crates/aeromesh-engine/src/server.rs")
+        self.assertIn('"/internal/rotate-cluster-key"', srv_src)
+
+        pair_src = self._read("crates/aeromesh-cli/src/pairing.rs")
+        self.assertIn("ManagedWorkerCoordinator", pair_src)
+        self.assertIn("dispatch_supervisor_rotation", pair_src)
+
+        js_src = self._read("static/js/cluster_pair.js")
+        self.assertIn("partial_manual_action_required", js_src)
+        self.assertIn("Key rotation incomplete", js_src)
+
 
 class TestStockRpcPowerShellPolicy(unittest.TestCase):
     def _run_ps_policy(self, body: str) -> subprocess.CompletedProcess:

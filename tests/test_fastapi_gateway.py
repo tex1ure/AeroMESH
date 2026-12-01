@@ -612,3 +612,235 @@ def test_operator_token_header_is_stripped_before_upstream_proxy(monkeypatch):
     lowered_keys = [k.lower() for k, _ in headers]
     assert "x-aeromesh-operator-token" not in lowered_keys
     assert [v for k, v in headers if k.lower() == "authorization"] == ["Bearer real-key"]
+
+
+# ---------------------------------------------------------------------------
+# Security Lead #4: Coordinated key rotation & live revocation lifecycle
+# (pairing/rotation-managed-worker-stale-secret)
+# ---------------------------------------------------------------------------
+def test_pairing_rotation_managed_worker_stale_secret(client, monkeypatch, tmp_path):
+    """End-to-end lifecycle for pairing/rotation-managed-worker-stale-secret:
+    pre-rotation key_v1 succeeds -> rotate coordinates managed worker + sync daemon ->
+    existing key_v1 session is revoked -> new key_v1 attempts rejected -> key_v2 succeeds ->
+    worker respawn picks up key_v2 instead of startup env snapshot.
+    """
+    import http.server
+    import socket
+    import threading
+    from peer_model_sync import fetch_peer_manifest
+
+    env_file = tmp_path / ".env"
+    peers_file = tmp_path / "paired_peers.json"
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(exist_ok=True)
+    peers_file.write_text("[]", encoding="utf-8")
+
+    initial_secret = "key_v1_initial_cluster_secret"
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", initial_secret)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "load_paired_peers", lambda: json.loads(peers_file.read_text(encoding="utf-8")))
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
+    monkeypatch.setattr(gateway_app, "get_primary_models_dir", lambda: str(models_dir))
+
+    # Simulate an active key_v1 session socket held open with the managed worker.
+    s_peer, s_worker = socket.socketpair()
+    sup_token = "supervisor-only-token-xyz"
+    worker_state = {
+        "secret": initial_secret,
+        "epoch": 1,
+        "open_sockets": [s_worker],
+        "bad_auth_attempts": 0,
+    }
+
+    class WorkerControlHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            if self.path != "/internal/rotate-cluster-key":
+                self.send_response(404)
+                self.end_headers()
+                return
+            tok = self.headers.get("X-AeroMesh-Supervisor-Token", "")
+            if tok != sup_token:
+                worker_state["bad_auth_attempts"] += 1
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b'{"ok":false,"error":"unauthorized"}')
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            worker_state["secret"] = body["new_secret"]
+            worker_state["epoch"] += 1
+            revoked = len(worker_state["open_sockets"])
+            for sock in list(worker_state["open_sockets"]):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            worker_state["open_sockets"].clear()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"ok": True, "epoch": worker_state["epoch"], "revoked_sessions": revoked}).encode("utf-8")
+            )
+
+    ctrl_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WorkerControlHandler)
+    ctrl_thread = threading.Thread(target=ctrl_srv.serve_forever, daemon=True)
+    ctrl_thread.start()
+    ctrl_url = f"http://127.0.0.1:{ctrl_srv.server_address[1]}/internal/rotate-cluster-key"
+
+    class FakeProc:
+        pid = 424242
+        def poll(self):
+            return None
+        def kill(self):
+            pass
+        def wait(self, timeout=None):
+            return 0
+
+    nm = gateway_app.NodeRuntimeManager()
+    nm.process = FakeProc()
+    nm.role = "worker"
+    nm.worker_id = "local-worker-0"
+    nm.control_url = ctrl_url
+    nm.supervisor_token = sup_token
+    nm.last_launch_args = None
+    monkeypatch.setattr(gateway_app, "node_manager", nm)
+
+    sync_loop = asyncio.new_event_loop()
+    sync_thread = threading.Thread(target=sync_loop.run_forever, daemon=True)
+    sync_thread.start()
+    sync_port = asyncio.run_coroutine_threadsafe(
+        gateway_app.peer_sync_server.start("127.0.0.1", 0), sync_loop
+    ).result(timeout=5)
+    try:
+        # Baseline: key_v1 authenticates cleanly pre-rotation, and control endpoint rejects key_v1.
+        m_pre = asyncio.run_coroutine_threadsafe(
+            fetch_peer_manifest("127.0.0.1", sync_port, initial_secret), sync_loop
+        ).result(timeout=5)
+        assert m_pre["node_name"]
+        import urllib.request
+        import urllib.error
+        bad_req = urllib.request.Request(
+            ctrl_url,
+            data=json.dumps({"new_secret": "hijack"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-AeroMesh-Supervisor-Token": initial_secret},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(bad_req, timeout=2)
+        assert exc.value.code == 401
+        assert worker_state["secret"] == initial_secret
+
+        # Trigger coordinated rotation
+        rot_resp = client.post("/api/cluster/pair/rotate")
+        assert rot_resp.status_code == 200
+        rot_data = rot_resp.json()
+        assert rot_data["status"] == "completed"
+        assert rot_data["managed_workers"][0]["method"] == "live_reload"
+        assert rot_data["managed_workers"][0]["verified"] is True
+        assert rot_data["managed_workers"][0]["revoked_sessions"] == 1
+
+        # Existing open key_v1 socket was closed by the managed worker during rotation
+        assert s_peer.recv(16) == b""
+
+        # Rotated key persisted to .env and live process env, mismatching key_v1
+        new_secret = os.environ["AEROMESH_WORKER_SECRET"]
+        assert new_secret != initial_secret
+        assert worker_state["secret"] == new_secret
+        assert f"AEROMESH_WORKER_SECRET={new_secret}" in env_file.read_text(encoding="utf-8")
+
+        # Worker spawn env dynamically reads latest rotated secret (never stale startup snapshot)
+        respawn_env = nm.build_spawn_env(4096, 999, None, "next-sup-token")
+        assert respawn_env["AEROMESH_WORKER_SECRET"] == new_secret
+
+        # Old key_v1 is rejected by peer_sync_server while new key_v2 succeeds
+        with pytest.raises(PermissionError):
+            asyncio.run_coroutine_threadsafe(
+                fetch_peer_manifest("127.0.0.1", sync_port, initial_secret), sync_loop
+            ).result(timeout=5)
+        m_post = asyncio.run_coroutine_threadsafe(
+            fetch_peer_manifest("127.0.0.1", sync_port, new_secret), sync_loop
+        ).result(timeout=5)
+        assert m_post["node_name"]
+
+        # When unmanaged remote peers are saved, status must explicitly report partial_manual_action_required
+        peers_file.write_text(json.dumps([{"id": "remote-peer-99", "node_name": "Remote-Laptop"}]), encoding="utf-8")
+        rot2 = client.post("/api/cluster/pair/rotate")
+        assert rot2.status_code == 200
+        d2 = rot2.json()
+        assert d2["status"] == "partial_manual_action_required"
+        assert "remote-peer-99" in d2["unmanaged_peers_requiring_rejoin"]
+    finally:
+        s_peer.close()
+        ctrl_srv.shutdown()
+        ctrl_srv.server_close()
+        try:
+            asyncio.run_coroutine_threadsafe(gateway_app.peer_sync_server.stop(), sync_loop).result(timeout=5)
+        finally:
+            sync_loop.call_soon_threadsafe(sync_loop.stop)
+            sync_thread.join(timeout=2)
+
+
+def test_rotation_fail_closed_fallback_respawns_or_fails_on_unresponsive_worker(client, monkeypatch, tmp_path):
+    """If managed worker refuses live control ack, gateway terminates & respawns with new key,
+    or returns HTTP 500 failed if termination itself fails (never 200 OK with stale worker)."""
+    env_file = tmp_path / ".env"
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "load_paired_peers", lambda: [])
+
+    class HangingProc:
+        pid = 919191
+        def __init__(self, allow_kill):
+            self.allow_kill = allow_kill
+            self.killed = False
+        def poll(self):
+            return 0 if (self.allow_kill and self.killed) else None
+        def kill(self):
+            self.killed = True
+        def wait(self, timeout=None):
+            return 0
+
+    # Case 1: Control endpoint unreachable, process terminates cleanly and respawns with rotated secret
+    nm = gateway_app.NodeRuntimeManager()
+    proc1 = HangingProc(allow_kill=True)
+    nm.process = proc1
+    nm.role = "worker"
+    nm.control_url = "http://127.0.0.1:1/internal/rotate-cluster-key"
+    nm.supervisor_token = "tok"
+    nm.last_launch_args = {"role": "worker", "model": "mock.gguf", "peers": ""}
+    respawned_with = {}
+
+    def fake_respawn(**kwargs):
+        respawned_with["secret"] = os.environ["AEROMESH_WORKER_SECRET"]
+        respawned_with["kwargs"] = kwargs
+        return {"status": "ok"}
+
+    monkeypatch.setattr(nm, "start", fake_respawn)
+    monkeypatch.setattr(gateway_app, "node_manager", nm)
+
+    r1 = client.post("/api/cluster/pair/rotate")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["status"] == "completed"
+    assert d1["managed_workers"][0]["method"] == "respawned"
+    assert d1["managed_workers"][0]["verified"] is True
+    assert proc1.killed is True
+    assert respawned_with["secret"] == os.environ["AEROMESH_WORKER_SECRET"]
+
+    # Case 2: Control fails AND process refuses to die -> fail closed HTTP 500
+    nm2 = gateway_app.NodeRuntimeManager()
+    nm2.process = HangingProc(allow_kill=False)
+    nm2.role = "worker"
+    nm2.control_url = "http://127.0.0.1:1/internal/rotate-cluster-key"
+    nm2.supervisor_token = "tok"
+    monkeypatch.setattr(gateway_app, "node_manager", nm2)
+
+    r2 = client.post("/api/cluster/pair/rotate")
+    assert r2.status_code == 500
+    d2 = r2.json()
+    assert d2["status"] == "failed"
+    assert d2["managed_workers"][0]["method"] == "failed_revocation"
+    assert d2["managed_workers"][0]["verified"] is False

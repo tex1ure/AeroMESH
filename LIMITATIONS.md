@@ -78,3 +78,4 @@ The deterministic GGUF slicer (`crates/aeromesh-engine/src/gguf_slicer.rs`) targ
 | **Session State** | In-memory KV cache | Low edge footprint | Optional SQLite persistence |
 | **Context Limit** | Hard `n_ctx` cap (default 4096) | Prevents 8 GB GPU OOM | Dynamic RoPE & FlashAttention-2 |
 | **Concurrency** | Single active generation | Predictable consumer VRAM | Continuous batching |
+| **Key Rotation Scope** | Supervisor-managed local nodes rotate + revoke live; external peers require re-pairing | No unauthenticated remote process control | Distributed signed revocation gossip |

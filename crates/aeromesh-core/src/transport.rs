@@ -1,11 +1,13 @@
 use anyhow::{bail, Result};
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use crate::activation::{ActivationFrame, TokenResponseFrame};
-use crate::secure_channel::SecureTcpChannel;
+use crate::secure_channel::{ClusterKeyState, SecureTcpChannel, SessionLease};
 use crate::shm::{SharedMemoryRingBuffer, DEFAULT_SHM_BUFFER_SIZE};
 
 // ---------------------------------------------------------------------------
@@ -14,12 +16,55 @@ use crate::shm::{SharedMemoryRingBuffer, DEFAULT_SHM_BUFFER_SIZE};
 
 pub struct TcpPipelineTransport {
     channel: SecureTcpChannel,
+    epoch_rx: Option<watch::Receiver<u64>>,
+    session_epoch: u64,
+    lease: Option<SessionLease>,
 }
 
 impl TcpPipelineTransport {
     /// Wraps an already mutually-authenticated encrypted worker TCP channel.
     pub fn new(channel: SecureTcpChannel) -> Self {
-        Self { channel }
+        let session_epoch = channel.session_epoch();
+        Self {
+            channel,
+            epoch_rx: None,
+            session_epoch,
+            lease: None,
+        }
+    }
+
+    /// Wraps an authenticated channel bound to `key_state` so rotation immediately aborts I/O.
+    pub fn new_with_key_state(channel: SecureTcpChannel, key_state: &Arc<ClusterKeyState>) -> Self {
+        let session_epoch = channel.session_epoch();
+        let epoch_rx = Some(key_state.subscribe());
+        let lease = if session_epoch > 0 {
+            Some(key_state.register_session(session_epoch))
+        } else {
+            None
+        };
+        Self {
+            channel,
+            epoch_rx,
+            session_epoch,
+            lease,
+        }
+    }
+
+    async fn check_epoch_active(&mut self) -> Result<()> {
+        if let Some(ref rx) = self.epoch_rx {
+            if self.session_epoch > 0 && *rx.borrow() > self.session_epoch {
+                if let Some(ref lease) = self.lease {
+                    lease.mark_revoked();
+                }
+                self.channel.shutdown().await;
+                bail!("Coordinator session revoked due to cluster key rotation");
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.channel.shutdown().await;
     }
 
     pub async fn connect(addr: SocketAddr) -> Result<Self> {
@@ -33,7 +78,7 @@ impl TcpPipelineTransport {
         )
         .await
         .map_err(|_| anyhow::anyhow!("Secure worker channel handshake timed out"))??;
-        Ok(Self { channel })
+        Ok(Self::new(channel))
     }
 
     #[cfg(windows)]
@@ -116,18 +161,46 @@ impl TcpPipelineTransport {
     }
 
     pub async fn send_activation(&mut self, frame: &ActivationFrame) -> Result<()> {
+        self.check_epoch_active().await?;
         self.channel.write_activation(frame).await
     }
 
     pub async fn recv_activation(&mut self) -> Result<ActivationFrame> {
+        self.check_epoch_active().await?;
+        if let Some(ref mut rx) = self.epoch_rx {
+            let res = self
+                .channel
+                .read_activation_with_epoch(rx, self.session_epoch)
+                .await;
+            if res.is_err() {
+                if let Some(ref lease) = self.lease {
+                    lease.mark_revoked();
+                }
+            }
+            return res;
+        }
         self.channel.read_activation().await
     }
 
     pub async fn send_response(&mut self, frame: &TokenResponseFrame) -> Result<()> {
+        self.check_epoch_active().await?;
         self.channel.write_token_response(frame).await
     }
 
     pub async fn recv_response(&mut self) -> Result<TokenResponseFrame> {
+        self.check_epoch_active().await?;
+        if let Some(ref mut rx) = self.epoch_rx {
+            let res = self
+                .channel
+                .read_token_response_with_epoch(rx, self.session_epoch)
+                .await;
+            if res.is_err() {
+                if let Some(ref lease) = self.lease {
+                    lease.mark_revoked();
+                }
+            }
+            return res;
+        }
         self.channel.read_token_response().await
     }
 }

@@ -213,6 +213,55 @@ class TestPeerModelSyncEndToEnd(unittest.TestCase):
 
         asyncio.run(_scenario())
 
+    def test_sync_session_and_jobs_revoke_immediately_on_key_rotation(self):
+        async def _scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                dir_srv = os.path.join(tmp, "srv")
+                os.makedirs(dir_srv, exist_ok=True)
+                p = os.path.join(dir_srv, "model.gguf")
+                _write_fake_gguf(p, b"A" * 512)
+
+                state = {"secret": "key_v1_sync_secret"}
+                srv = PeerModelSyncServer(
+                    get_secret=lambda: state["secret"],
+                    get_models_dirs=lambda: [dir_srv],
+                    get_primary_dir=lambda: dir_srv,
+                    get_node_meta=lambda: {"node_name": "Sync-Node", "gpu": "Test"},
+                )
+                port = await srv.start("127.0.0.1", 0)
+                try:
+                    # 1. Pre-rotation manifest succeeds with key_v1
+                    m1 = await fetch_peer_manifest("127.0.0.1", port, "key_v1_sync_secret")
+                    self.assertEqual(m1["node_name"], "Sync-Node")
+
+                    # 2. Queue an active job under key_v1 and rotate/revoke mid-flight
+                    jm = PeerSyncJobManager()
+                    slow_job = jm.start_pull(
+                        peer_name="Sync-Node",
+                        host="127.0.0.1",
+                        port=port,
+                        filename="model.gguf",
+                        primary_dir=tmp,
+                        secret="key_v1_sync_secret",
+                    )
+
+                    revoked_conns = await srv.revoke_active_sessions()
+                    revoked_jobs = jm.revoke_active_transfers("Cluster key rotated.")
+                    state["secret"] = "key_v2_sync_secret"
+
+                    self.assertGreaterEqual(revoked_conns + revoked_jobs, 1)
+                    self.assertEqual(jm.get_job(slow_job["id"])["status"], "cancelled")
+
+                    # 3. Old secret is immediately rejected; rotated secret succeeds
+                    with self.assertRaises(PermissionError):
+                        await fetch_peer_manifest("127.0.0.1", port, "key_v1_sync_secret")
+                    m2 = await fetch_peer_manifest("127.0.0.1", port, "key_v2_sync_secret")
+                    self.assertEqual(m2["node_name"], "Sync-Node")
+                finally:
+                    await srv.stop()
+
+        asyncio.run(_scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

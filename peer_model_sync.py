@@ -367,10 +367,14 @@ class PeerModelSyncServer:
         self.server: Optional[asyncio.AbstractServer] = None
         self.port: int = DEFAULT_SYNC_PORT
         self.active: bool = False
+        self._key_epoch: int = 1
+        self._active_writers: Dict[asyncio.StreamWriter, int] = {}
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     async def start(self, bind_host: str = "0.0.0.0", port: int = DEFAULT_SYNC_PORT) -> int:
         if self.active and self.server is not None:
             return self.port
+        self._loop = asyncio.get_running_loop()
         self.server = await asyncio.start_server(self._handle_client, bind_host, port)
         sockets = self.server.sockets or []
         if sockets:
@@ -380,8 +384,28 @@ class PeerModelSyncServer:
         self.active = True
         return self.port
 
+    async def revoke_active_sessions(self) -> int:
+        """Increment key epoch and immediately close all active sync connections."""
+        self._key_epoch += 1
+        revoked = 0
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        for w in list(self._active_writers.keys()):
+            revoked += 1
+            try:
+                if self._loop is not None and running_loop is not self._loop and not self._loop.is_closed():
+                    self._loop.call_soon_threadsafe(w.close)
+                else:
+                    w.close()
+            except Exception:
+                pass
+        return revoked
+
     async def stop(self) -> None:
         self.active = False
+        await self.revoke_active_sessions()
         if self.server is not None:
             try:
                 self.server.close()
@@ -392,6 +416,8 @@ class PeerModelSyncServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
+            session_epoch = self._key_epoch
+            self._active_writers[writer] = session_epoch
             secret = str(self._get_secret() or "").strip()
             if not secret:
                 await _write_json_line(writer, {"ok": False, "error": "Cluster secret not configured on peer."})
@@ -503,6 +529,8 @@ class PeerModelSyncServer:
                         f.seek(offset)
                     remaining = total_size - offset
                     while remaining > 0:
+                        if self._key_epoch != session_epoch:
+                            raise ConnectionError("Sync session revoked due to cluster key rotation.")
                         chunk = await asyncio.to_thread(f.read, min(SYNC_CHUNK_BYTES, remaining))
                         if not chunk:
                             break
@@ -585,6 +613,8 @@ class PeerModelSyncServer:
                     if resume_offset > 0:
                         f.seek(resume_offset)
                     while received < size_bytes:
+                        if self._key_epoch != session_epoch:
+                            raise ConnectionError("Sync session revoked due to cluster key rotation.")
                         to_read = min(SYNC_CHUNK_BYTES, size_bytes - received)
                         chunk = await asyncio.wait_for(reader.read(to_read), timeout=SYNC_IO_TIMEOUT)
                         if not chunk:
@@ -621,6 +651,7 @@ class PeerModelSyncServer:
         except Exception:
             pass
         finally:
+            self._active_writers.pop(writer, None)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -910,6 +941,31 @@ class PeerSyncJobManager:
         self._jobs: Dict[str, dict] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
         self._cancel_flags: Dict[str, bool] = {}
+        self._key_epoch: int = 1
+        self._job_epochs: Dict[str, int] = {}
+        self._active_writers: Dict[str, asyncio.StreamWriter] = {}
+
+    def revoke_active_transfers(self, reason: str = "Cluster key rotated.") -> int:
+        """Advance epoch, cancel queued/active sync tasks, and close open sockets."""
+        self._key_epoch += 1
+        revoked = 0
+        for job_id, job in list(self._jobs.items()):
+            if job.get("status") in ("queued", "syncing"):
+                revoked += 1
+                self._cancel_flags[job_id] = True
+                w = self._active_writers.get(job_id)
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:
+                        pass
+                task = self._tasks.get(job_id)
+                if task and not task.done():
+                    task.cancel()
+                job["status"] = "cancelled"
+                job["error"] = reason
+                job["finished_at"] = time.time()
+        return revoked
 
     def list_jobs(self) -> List[dict]:
         items = list(self._jobs.values())
@@ -981,6 +1037,7 @@ class PeerSyncJobManager:
         }
         self._jobs[job_id] = job
         self._cancel_flags[job_id] = False
+        self._job_epochs[job_id] = self._key_epoch
         self._tasks[job_id] = asyncio.create_task(
             self._run_push(job_id, host, port, safe_name, local_path, info, secret, on_complete)
         )
@@ -1032,6 +1089,7 @@ class PeerSyncJobManager:
         }
         self._jobs[job_id] = job
         self._cancel_flags[job_id] = False
+        self._job_epochs[job_id] = self._key_epoch
         self._tasks[job_id] = asyncio.create_task(
             self._run_pull(job_id, host, port, safe_name, target_path, primary_dir, secret, on_complete)
         )
@@ -1049,9 +1107,12 @@ class PeerSyncJobManager:
         on_complete: Optional[Callable[[], None]],
     ) -> None:
         job = self._jobs[job_id]
+        expected_epoch = self._job_epochs.get(job_id, self._key_epoch)
         writer = None
         try:
             job["status"] = "syncing"
+            if self._key_epoch != expected_epoch:
+                raise asyncio.CancelledError()
             size_bytes = int(info["size_bytes"])
             reader, writer, resp = await _open_authenticated_sync_channel(
                 host=host,
@@ -1062,6 +1123,7 @@ class PeerSyncJobManager:
                 extra_req={"size_bytes": size_bytes, "fingerprint": info["fingerprint"]},
                 timeout=6.0,
             )
+            self._active_writers[job_id] = writer
 
             if resp.get("already_synced"):
                 job["transferred_bytes"] = size_bytes
@@ -1083,7 +1145,7 @@ class PeerSyncJobManager:
                 if offset > 0:
                     f.seek(offset)
                 while sent < size_bytes:
-                    if self._cancel_flags.get(job_id):
+                    if self._cancel_flags.get(job_id) or self._key_epoch != expected_epoch:
                         raise asyncio.CancelledError()
                     chunk = await asyncio.to_thread(f.read, min(SYNC_CHUNK_BYTES, size_bytes - sent))
                     if not chunk:
@@ -1121,6 +1183,7 @@ class PeerSyncJobManager:
             job["error"] = str(exc)
             job["finished_at"] = time.time()
         finally:
+            self._active_writers.pop(job_id, None)
             if writer is not None:
                 try:
                     writer.close()
@@ -1140,10 +1203,13 @@ class PeerSyncJobManager:
         on_complete: Optional[Callable[[], None]],
     ) -> None:
         job = self._jobs[job_id]
+        expected_epoch = self._job_epochs.get(job_id, self._key_epoch)
         writer = None
         part_path = target_path + SYNC_PART_SUFFIX
         try:
             job["status"] = "syncing"
+            if self._key_epoch != expected_epoch:
+                raise asyncio.CancelledError()
             resume_offset = 0
             if os.path.isfile(part_path):
                 resume_offset = os.path.getsize(part_path)
@@ -1157,6 +1223,7 @@ class PeerSyncJobManager:
                 extra_req={"offset": resume_offset},
                 timeout=6.0,
             )
+            self._active_writers[job_id] = writer
 
             size_bytes = int(resp.get("size_bytes") or 0)
             expected_fp = str(resp.get("fingerprint") or "").strip().lower()
@@ -1188,7 +1255,7 @@ class PeerSyncJobManager:
                 if actual_offset > 0 and mode == "r+b":
                     f.seek(actual_offset)
                 while received < size_bytes:
-                    if self._cancel_flags.get(job_id):
+                    if self._cancel_flags.get(job_id) or self._key_epoch != expected_epoch:
                         raise asyncio.CancelledError()
                     to_read = min(SYNC_CHUNK_BYTES, size_bytes - received)
                     chunk = await asyncio.wait_for(reader.read(to_read), timeout=SYNC_IO_TIMEOUT)
@@ -1231,6 +1298,7 @@ class PeerSyncJobManager:
             job["error"] = str(exc)
             job["finished_at"] = time.time()
         finally:
+            self._active_writers.pop(job_id, None)
             if writer is not None:
                 try:
                     writer.close()

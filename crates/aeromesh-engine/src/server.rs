@@ -30,7 +30,10 @@ use tower::{buffer::BufferLayer, limit::RateLimitLayer, ServiceBuilder};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{error, info};
 
-use crate::pipeline::{CoordinatorStatus, PipelineCoordinatorClient};
+use crate::pipeline::{
+    build_worker_control_router, execute_supervisor_rotation, CoordinatorStatus,
+    PipelineCoordinatorClient, RotateClusterKeyRequest,
+};
 use crate::slice_loader::ChatTemplateFormat;
 
 // ---------------------------------------------------------------------------
@@ -472,6 +475,8 @@ pub struct AppState {
     pub model_name: Mutex<String>,
     pub cluster_meta: std::sync::RwLock<ClusterMeta>,
     pub abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub key_state: Arc<aeromesh_core::ClusterKeyState>,
+    pub supervisor_control_token: String,
 }
 
 pub struct PipelineHttpServer {
@@ -480,6 +485,15 @@ pub struct PipelineHttpServer {
 
 impl PipelineHttpServer {
     pub fn new(coordinator: PipelineCoordinatorClient, model_name: String) -> Self {
+        let token = std::env::var("AEROMESH_SUPERVISOR_TOKEN").unwrap_or_default();
+        Self::new_with_supervisor_token(coordinator, model_name, token)
+    }
+
+    pub fn new_with_supervisor_token(
+        coordinator: PipelineCoordinatorClient,
+        model_name: String,
+        supervisor_control_token: String,
+    ) -> Self {
         let meta = ClusterMeta {
             model_path: coordinator.model_path.to_string_lossy().to_string(),
             local_layer_start: coordinator.local_slice.layer_start,
@@ -494,14 +508,26 @@ impl PipelineHttpServer {
         };
 
         let abort_flag = coordinator.abort_flag.clone();
+        let key_state = coordinator.key_state.clone();
         Self {
             state: Arc::new(AppState {
                 coordinator: Mutex::new(coordinator),
                 model_name: Mutex::new(model_name),
                 cluster_meta: std::sync::RwLock::new(meta),
                 abort_flag,
+                key_state,
+                supervisor_control_token,
             }),
         }
+    }
+
+    pub fn build_internal_control_router(state: Arc<AppState>) -> Router {
+        Router::new()
+            .route(
+                "/internal/rotate-cluster-key",
+                post(handle_internal_rotate_cluster_key),
+            )
+            .with_state(state)
     }
 
     pub async fn run(&self, host: &str, port: u16) -> Result<()> {
@@ -546,8 +572,7 @@ impl PipelineHttpServer {
             .route("/api/chat/stream", post(handle_chat_completions))
             .layer(completions_rate_limiter);
 
-        // 5. Assemble Final Router
-        let app = Router::new()
+        let api_router = Router::new()
             .merge(health_router)
             .merge(completions_router)
             .route("/v1/models", get(handle_models))
@@ -559,13 +584,55 @@ impl PipelineHttpServer {
             .layer(cors)
             .with_state(self.state.clone());
 
+        // 5. Assemble Final Router (internal control route uses supervisor token, isolated from API Bearer middleware)
+        let control_router = Self::build_internal_control_router(self.state.clone());
+        let app = api_router.merge(control_router);
+
         let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
         info!(addr = %addr, "🌐 AeroMesh OpenAI-Compatible SSE API Server Listening");
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
 
         Ok(())
+    }
+}
+
+async fn handle_internal_rotate_cluster_key(
+    State(state): State<Arc<AppState>>,
+    peer_info: Option<axum::extract::ConnectInfo<SocketAddr>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<RotateClusterKeyRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let peer_ip = peer_info.map(|c| c.0.ip());
+    match execute_supervisor_rotation(
+        &state.key_state,
+        &headers,
+        peer_ip,
+        &state.supervisor_control_token,
+        &req,
+    )
+    .await
+    {
+        Ok((epoch, revoked_sessions)) => {
+            if let Ok(mut coord) = state.coordinator.try_lock() {
+                coord.revoke_transport().await;
+            }
+            let _ = build_worker_control_router;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "epoch": epoch,
+                    "revoked_sessions": revoked_sessions,
+                })),
+            )
+        }
+        Err((status, payload)) => (status, Json(payload)),
     }
 }
 
@@ -1803,6 +1870,7 @@ mod tests {
             target_dtype: aeromesh_core::ActivationDtype::RawF32,
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: Arc::new(aeromesh_core::ClusterKeyState::from_env()),
         };
         let server = PipelineHttpServer::new(dummy_client, "mock".to_string());
         let Json(res) = handle_chat_abort(State(server.state.clone())).await;
@@ -1914,5 +1982,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body_bytes2[..], b"chat_ok");
+    }
+
+    #[tokio::test]
+    async fn test_internal_rotate_cluster_key_requires_supervisor_token_and_updates_epoch() {
+        use tower::ServiceExt;
+
+        let ks = Arc::new(aeromesh_core::ClusterKeyState::new("initial-key-v1"));
+        let dummy_client = PipelineCoordinatorClient {
+            model_path: std::path::PathBuf::from("mock.gguf"),
+            local_slice: crate::LayerSliceConfig::new(0, 0, 1).unwrap(),
+            worker_addrs: Vec::new(),
+            instance: None,
+            status: CoordinatorStatus::Closed,
+            hidden_dim: 128,
+            total_layers: 1,
+            transport: None,
+            last_rtt_ms: None,
+            target_dtype: aeromesh_core::ActivationDtype::RawF32,
+            sampling: None,
+            abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: ks.clone(),
+        };
+        let server = PipelineHttpServer::new_with_supervisor_token(
+            dummy_client,
+            "mock".to_string(),
+            "sup-secret-123".to_string(),
+        );
+        let router = PipelineHttpServer::build_internal_control_router(server.state.clone());
+
+        // Cluster key cannot trigger control endpoint
+        let bad_req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/internal/rotate-cluster-key")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(crate::pipeline::SUPERVISOR_TOKEN_HEADER, "initial-key-v1")
+            .body(axum::body::Body::from(r#"{"new_secret":"rotated-key-v2"}"#))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(bad_req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let lease = ks.register_session(1);
+        drop(lease);
+
+        let ok_req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/internal/rotate-cluster-key")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(crate::pipeline::SUPERVISOR_TOKEN_HEADER, "sup-secret-123")
+            .body(axum::body::Body::from(r#"{"new_secret":"rotated-key-v2"}"#))
+            .unwrap();
+        let ok_resp = router.oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["epoch"], 2);
+        assert_eq!(ks.verify(b"initial-key-v1"), None);
+        assert_eq!(ks.verify(b"rotated-key-v2"), Some(2));
     }
 }

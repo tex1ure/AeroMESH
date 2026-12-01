@@ -16,7 +16,8 @@ pub use llama_ffi::ensure_llama_initialized;
 pub use pipeline::{PipelineCoordinatorClient, PipelineWorkerService};
 pub use process::{
     evaluate_netsh_firewall_rules, is_tailscale_ip, parse_stock_rpc_allowed_peers,
-    validate_stock_rpc_bind, EngineSupervisor, FirewallPolicyStatus, StockRpcBindPolicy,
+    terminate_child_process, validate_stock_rpc_bind, EngineSupervisor, FirewallPolicyStatus,
+    StockRpcBindPolicy,
 };
 pub use server::{
     constant_time_eq_str, load_dotenv_if_present, ApiErrorDetail, ApiErrorResponse,

@@ -622,9 +622,25 @@ impl EngineSupervisor {
     pub fn shutdown_all(&mut self) {
         info!("Tearing down all active worker child processes");
         for mut child in self.active_children.drain(..) {
-            let _ = child.kill();
+            terminate_child_process(&mut child);
         }
     }
+}
+
+/// Terminates a child process (and its process tree on Windows) and waits for exit so
+/// listening sockets and old secrets cannot outlive rotation/shutdown.
+pub fn terminate_child_process(child: &mut Child) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = Command::new("taskkill")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .output();
+    }
+    let _ = child.kill();
+    child.wait().is_ok()
 }
 
 impl Drop for EngineSupervisor {

@@ -605,6 +605,18 @@ def get_backend_client() -> httpx.AsyncClient:
         )
     return backend_client
 
+
+async def reset_backend_client() -> None:
+    """Closes and discards the pooled backend client so stale keep-alive sockets do not survive key rotation."""
+    global backend_client
+    client = backend_client
+    backend_client = None
+    if client is not None and not getattr(client, "is_closed", True):
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manages shared HTTP client and authenticated peer model sync daemon."""
@@ -1182,6 +1194,27 @@ def _ensure_api_key() -> str:
     return fresh
 
 
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _read_persisted_env_var(key: str) -> str:
+    env_path = os.path.join(get_data_dir(), ".env")
+    if os.path.isfile(env_path):
+        prefix = f"{key}="
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    stripped = line.strip()
+                    if stripped.startswith(prefix):
+                        return stripped[len(prefix):].strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return os.environ.get(key, "").strip()
+
+
 class NodeRuntimeManager:
     def __init__(self):
         self.lock = threading.RLock()
@@ -1194,6 +1227,11 @@ class NodeRuntimeManager:
         self.ngl = cfg.get("ngl", DEFAULT_NGL)
         self.bind = cfg.get("bind_host", "127.0.0.1")
         self.process = None
+        self.worker_id = "local-0"
+        self.control_url: Optional[str] = None
+        self.supervisor_token: Optional[str] = None
+        self.key_epoch: int = int(os.environ.get("AEROMESH_KEY_EPOCH", "1") or "1")
+        self.last_launch_args: Optional[dict] = None
         self.logs = ["[AeroMesh Studio] Ready. Click a Role Card above to start Coordinator, Worker, or Full Local Mesh."]
 
     def push_log(self, line: str):
@@ -1213,8 +1251,10 @@ class NodeRuntimeManager:
                 return False
             return True
 
-    def stop(self):
+    def stop(self) -> bool:
+        """Stops the managed child process and verifies it has exited."""
         with self.lock:
+            exited = True
             if self.process is not None:
                 pid = self.process.pid
                 if sys.platform == "win32":
@@ -1232,9 +1272,39 @@ class NodeRuntimeManager:
                     self.process.wait(timeout=3)
                 except Exception:
                     pass
-                self.process = None
-            self.role = "idle"
-            self.logs.append("[AeroMesh Studio] Node stopped by user.")
+                exited = self.process.poll() is not None
+                if exited:
+                    self.process = None
+            if exited:
+                self.role = "idle"
+                self.control_url = None
+                self.supervisor_token = None
+                self.logs.append("[AeroMesh Studio] Node stopped by user.")
+            return exited
+
+    def build_spawn_env(
+        self,
+        safe_n_ctx: int,
+        safe_ngl: int,
+        control_bind: Optional[str],
+        supervisor_token: str,
+    ) -> dict:
+        """Builds a fresh child environment from live persisted config (never a stale boot snapshot)."""
+        env_map = os.environ.copy()
+        latest_worker_secret = _read_persisted_env_var("AEROMESH_WORKER_SECRET")
+        if latest_worker_secret:
+            env_map["AEROMESH_WORKER_SECRET"] = latest_worker_secret
+        latest_api_key = _read_persisted_env_var("AEROMESH_API_KEY")
+        if latest_api_key:
+            env_map["AEROMESH_API_KEY"] = latest_api_key
+        env_map["AEROMESH_N_CTX"] = str(safe_n_ctx)
+        env_map["AEROMESH_NGL"] = str(safe_ngl)
+        env_map["AEROMESH_SUPERVISOR_TOKEN"] = supervisor_token
+        if control_bind:
+            env_map["AEROMESH_CONTROL_BIND"] = control_bind
+        else:
+            env_map.pop("AEROMESH_CONTROL_BIND", None)
+        return env_map
 
     def start(
         self,
@@ -1277,6 +1347,15 @@ class NodeRuntimeManager:
         ]
         engine_exe = next((c for c in engine_candidates if os.path.exists(c)), exe_name)
 
+        supervisor_token = secrets.token_hex(32)
+        control_bind = None
+        if role_clean == "worker":
+            ctrl_port = _pick_free_loopback_port()
+            control_bind = f"127.0.0.1:{ctrl_port}"
+            control_url = f"http://{control_bind}/internal/rotate-cluster-key"
+        else:
+            control_url = f"{AEROMESH_BACKEND_URL}/internal/rotate-cluster-key"
+
         cmd = [engine_exe]
         if role_clean == "worker":
             cmd += [
@@ -1302,9 +1381,16 @@ class NodeRuntimeManager:
                 "--ctx", str(safe_n_ctx), "--ngl", str(safe_ngl),
             ]
 
-        child_env = os.environ.copy()
-        child_env["AEROMESH_N_CTX"] = str(safe_n_ctx)
-        child_env["AEROMESH_NGL"] = str(safe_ngl)
+        child_env = self.build_spawn_env(safe_n_ctx, safe_ngl, control_bind, supervisor_token)
+        launch_snapshot = {
+            "role": role_clean,
+            "model": model_path,
+            "peers": safe_peers,
+            "layers": safe_layers,
+            "n_ctx": safe_n_ctx,
+            "ngl": safe_ngl,
+            "bind": safe_bind,
+        }
 
         with self.lock:
             self.logs.clear()
@@ -1334,6 +1420,10 @@ class NodeRuntimeManager:
                 self.n_ctx = safe_n_ctx
                 self.ngl = safe_ngl
                 self.bind = safe_bind
+                self.control_url = control_url
+                self.supervisor_token = supervisor_token
+                self.key_epoch = int(os.environ.get("AEROMESH_KEY_EPOCH", str(self.key_epoch)) or "1")
+                self.last_launch_args = launch_snapshot
 
                 def log_reader(p: subprocess.Popen):
                     for line in iter(p.stdout.readline, ""):
@@ -1356,6 +1446,116 @@ class NodeRuntimeManager:
             except Exception as e:
                 self.logs.append(f"[AeroMesh Studio] Failed to start aeromesh.exe: {e}")
                 return {"status": "error", "message": str(e)}
+
+    def respawn_last(self) -> dict:
+        with self.lock:
+            args = dict(self.last_launch_args) if self.last_launch_args else None
+        if not args:
+            return {"status": "error", "message": "No previous launch parameters available for respawn."}
+        return self.start(**args)
+
+    async def _send_rotation_control(
+        self,
+        control_url: str,
+        supervisor_token: str,
+        new_secret: str,
+        drain_timeout: float,
+    ) -> dict:
+        timeout_cfg = httpx.Timeout(connect=2.0, read=max(3.0, drain_timeout + 1.0), write=2.0, pool=2.0)
+        async with httpx.AsyncClient(timeout=timeout_cfg, follow_redirects=False) as ctl:
+            resp = await ctl.post(
+                control_url,
+                json={"new_secret": new_secret, "drain_timeout_ms": int(drain_timeout * 1000)},
+                headers={"X-AeroMesh-Supervisor-Token": supervisor_token},
+            )
+            if resp.status_code != 200:
+                raise RuntimeError(f"Worker rotation control returned HTTP {resp.status_code}")
+            data = resp.json()
+            if not isinstance(data, dict) or not data.get("ok"):
+                raise RuntimeError(f"Worker rotation control rejected: {data}")
+            return data
+
+    async def rotate_managed_workers(
+        self,
+        new_secret: str,
+        new_epoch: int,
+        drain_timeout: float = 3.0,
+    ) -> list:
+        """Coordinates key rotation & live session revocation across all managed child processes."""
+        if not self.is_running():
+            return []
+
+        with self.lock:
+            worker_id = self.worker_id
+            role = self.role
+            control_url = self.control_url
+            supervisor_token = self.supervisor_token
+            can_respawn = self.last_launch_args is not None
+
+        if control_url and supervisor_token:
+            try:
+                ack = await self._send_rotation_control(
+                    control_url, supervisor_token, new_secret, drain_timeout
+                )
+                with self.lock:
+                    self.key_epoch = new_epoch
+                return [{
+                    "worker_id": worker_id,
+                    "role": role,
+                    "method": "live_reload",
+                    "revoked_sessions": int(ack.get("revoked_sessions") or 0),
+                    "worker_epoch": int(ack.get("epoch") or new_epoch),
+                    "verified": True,
+                }]
+            except Exception as exc:
+                logger.warning(
+                    "Live key rotation failed for managed worker '%s' (%s); falling back to termination%s.",
+                    worker_id, exc, "/respawn" if can_respawn else "",
+                )
+
+        # Fail-closed fallback: terminate child process cleanly so old key sockets cannot remain open.
+        exited = await asyncio.to_thread(self.stop)
+        if not exited:
+            return [{
+                "worker_id": worker_id,
+                "role": role,
+                "method": "failed_revocation",
+                "revoked_sessions": 0,
+                "verified": False,
+                "error": "Managed worker process failed to terminate after rotation timeout.",
+            }]
+
+        if can_respawn:
+            respawn_res = await asyncio.to_thread(self.respawn_last)
+            if respawn_res.get("status") != "ok":
+                return [{
+                    "worker_id": worker_id,
+                    "role": role,
+                    "method": "failed_revocation",
+                    "revoked_sessions": 0,
+                    "verified": False,
+                    "error": respawn_res.get("message") or "Failed to respawn worker with rotated key.",
+                }]
+            with self.lock:
+                self.key_epoch = new_epoch
+            return [{
+                "worker_id": worker_id,
+                "role": role,
+                "method": "respawned",
+                "revoked_sessions": 0,
+                "verified": True,
+            }]
+
+        with self.lock:
+            self.key_epoch = new_epoch
+        return [{
+            "worker_id": worker_id,
+            "role": role,
+            "method": "terminated",
+            "revoked_sessions": 0,
+            "verified": True,
+        }]
+
 
 node_manager = NodeRuntimeManager()
 
@@ -3501,19 +3701,64 @@ async def cluster_pair_discover():
     return JSONResponse(status_code=200, content={"pairing_hosts": hosts})
 
 
+_ROTATION_LOOP_LOCKS: dict = {}
+_CLUSTER_KEY_EPOCH = int(os.getenv("AEROMESH_KEY_EPOCH", "1") or "1")
+
+
+def _get_rotation_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _ROTATION_LOOP_LOCKS.get(id(loop))
+    if lock is None:
+        lock = asyncio.Lock()
+        _ROTATION_LOOP_LOCKS[id(loop)] = lock
+    return lock
+
+
 @app.post("/api/cluster/pair/rotate", dependencies=[Depends(verify_gateway_access)])
 async def cluster_pair_rotate():
-    await pairing_manager.stop()
-    new_secret = secrets.token_hex(32)
-    _upsert_env_var("AEROMESH_WORKER_SECRET", new_secret)
-    return JSONResponse(
-        status_code=200,
-        content={
-            "status": "rotated",
-            "cluster_fingerprint": _secret_fingerprint(new_secret),
-            "pair_status": pairing_manager.status_payload(),
-        },
-    )
+    global _CLUSTER_KEY_EPOCH
+    async with _get_rotation_lock():
+        await pairing_manager.stop()
+        new_secret = secrets.token_hex(32)
+        _CLUSTER_KEY_EPOCH += 1
+        new_epoch = _CLUSTER_KEY_EPOCH
+
+        _upsert_env_var("AEROMESH_WORKER_SECRET", new_secret)
+        _upsert_env_var("AEROMESH_KEY_EPOCH", str(new_epoch))
+
+        await reset_backend_client()
+        revoked_sync = await peer_sync_server.revoke_active_sessions()
+        revoked_sync += peer_sync_jobs.revoke_active_transfers("Cluster key rotated.")
+
+        managed_workers = await node_manager.rotate_managed_workers(new_secret, new_epoch)
+        unmanaged_peers = [
+            str(p.get("id") or p.get("node_name") or p.get("worker_endpoint") or "remote-peer")
+            for p in load_paired_peers()
+        ]
+
+        any_failed = any(not bool(w.get("verified")) for w in managed_workers)
+        if any_failed:
+            status_str = "failed"
+            http_status = 500
+        elif unmanaged_peers:
+            status_str = "partial_manual_action_required"
+            http_status = 200
+        else:
+            status_str = "completed"
+            http_status = 200
+
+        return JSONResponse(
+            status_code=http_status,
+            content={
+                "status": status_str,
+                "key_epoch": new_epoch,
+                "cluster_fingerprint": _secret_fingerprint(new_secret),
+                "managed_workers": managed_workers,
+                "unmanaged_peers_requiring_rejoin": unmanaged_peers,
+                "revoked_sync_sessions": revoked_sync,
+                "pair_status": pairing_manager.status_payload(),
+            },
+        )
 
 
 @app.post("/api/cluster/pair/remove", dependencies=[Depends(verify_gateway_access)])

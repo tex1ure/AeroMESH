@@ -18,8 +18,12 @@ use bytes::BytesMut;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::activation::{
     ActivationFrame, HandshakeRequest, HandshakeResponse, TokenResponseFrame, HANDSHAKE_REQ_MAGIC,
@@ -298,6 +302,274 @@ fn check_peer_allowed(remote_peer_id: &str, allowed_remote_ids: &[String]) -> Re
     )
 }
 
+/// Zeroized-on-drop wrapper for cluster secret bytes.
+#[derive(Clone, Default)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn from_str_trimmed(raw: &str) -> Self {
+        Self(raw.trim().as_bytes().to_vec())
+    }
+
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            unsafe {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        compiler_fence(Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RotationResult {
+    pub previous_epoch: u64,
+    pub epoch: u64,
+    pub revoked_sessions: usize,
+}
+
+#[derive(Default)]
+struct KeyMaterial {
+    secret: SecretBytes,
+    epoch: u64,
+}
+
+/// Thread-safe live cluster key state with monotonic epoch tracking and
+/// immediate active-session invalidation signals.
+pub struct ClusterKeyState {
+    material: RwLock<KeyMaterial>,
+    epoch: AtomicU64,
+    epoch_tx: watch::Sender<u64>,
+    active_by_epoch: StdMutex<HashMap<u64, usize>>,
+    drain_notify: Notify,
+    revoked_sessions: AtomicU64,
+    rotation_lock: Mutex<()>,
+}
+
+/// RAII lease representing a single active authenticated peer session bound to `session_epoch`.
+pub struct SessionLease {
+    state: Arc<ClusterKeyState>,
+    session_epoch: u64,
+    revoked_counted: AtomicBool,
+}
+
+impl SessionLease {
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch
+    }
+
+    pub fn mark_revoked(&self) {
+        if !self.revoked_counted.swap(true, Ordering::SeqCst) {
+            self.state.revoked_sessions.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.active_by_epoch.lock() {
+            if let Some(cnt) = map.get_mut(&self.session_epoch) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    map.remove(&self.session_epoch);
+                }
+            }
+        }
+        self.state.drain_notify.notify_waiters();
+    }
+}
+
+impl ClusterKeyState {
+    pub fn new(initial_secret: &str) -> Self {
+        let trimmed = initial_secret.trim();
+        let initial_epoch = if trimmed.is_empty() { 0 } else { 1 };
+        let (epoch_tx, _) = watch::channel(initial_epoch);
+        Self {
+            material: RwLock::new(KeyMaterial {
+                secret: SecretBytes::from_str_trimmed(trimmed),
+                epoch: initial_epoch,
+            }),
+            epoch: AtomicU64::new(initial_epoch),
+            epoch_tx,
+            active_by_epoch: StdMutex::new(HashMap::new()),
+            drain_notify: Notify::new(),
+            revoked_sessions: AtomicU64::new(0),
+            rotation_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let secret = std::env::var("AEROMESH_WORKER_SECRET").unwrap_or_default();
+        Self::new(&secret)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn revoked_sessions_total(&self) -> u64 {
+        self.revoked_sessions.load(Ordering::SeqCst)
+    }
+
+    pub fn active_sessions_before_epoch(&self, cutoff_epoch: u64) -> usize {
+        self.active_by_epoch
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .filter(|(ep, _)| **ep < cutoff_epoch)
+                    .map(|(_, c)| *c)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Constant-time check of presented secret bytes against the active key.
+    /// Returns the matched key epoch on success.
+    pub fn verify(&self, presented: &[u8]) -> Option<u64> {
+        let guard = self.material.read().ok()?;
+        let active = guard.secret.as_bytes();
+        let presented_trimmed = match std::str::from_utf8(presented) {
+            Ok(s) => s.trim().as_bytes(),
+            Err(_) => presented,
+        };
+        if active.is_empty() || guard.epoch == 0 {
+            return None;
+        }
+        if constant_time_eq(presented_trimmed, active) {
+            Some(guard.epoch)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn snapshot_secret_string(&self) -> Result<(String, u64)> {
+        let guard = self
+            .material
+            .read()
+            .map_err(|_| anyhow::anyhow!("ClusterKeyState lock poisoned"))?;
+        if guard.secret.is_empty() || guard.epoch == 0 {
+            bail!("AEROMESH_WORKER_SECRET is not configured");
+        }
+        let s = std::str::from_utf8(guard.secret.as_bytes())
+            .context("Cluster secret contains invalid UTF-8")?
+            .to_string();
+        Ok((s, guard.epoch))
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.epoch_tx.subscribe()
+    }
+
+    pub fn register_session(self: &Arc<Self>, session_epoch: u64) -> SessionLease {
+        if let Ok(mut map) = self.active_by_epoch.lock() {
+            *map.entry(session_epoch).or_insert(0) += 1;
+        }
+        SessionLease {
+            state: Arc::clone(self),
+            session_epoch,
+            revoked_counted: AtomicBool::new(false),
+        }
+    }
+
+    /// Atomically replaces the active secret, increments `epoch`, and broadcasts
+    /// the new epoch so subscribed connections abort immediately.
+    pub fn rotate(&self, new_key: SecretBytes) -> Result<RotationResult> {
+        let trimmed = match std::str::from_utf8(new_key.as_bytes()) {
+            Ok(s) => SecretBytes::from_str_trimmed(s),
+            Err(_) => new_key,
+        };
+        ensure!(
+            !trimmed.is_empty(),
+            "Rotated cluster secret cannot be empty"
+        );
+        let mut guard = self
+            .material
+            .write()
+            .map_err(|_| anyhow::anyhow!("ClusterKeyState lock poisoned"))?;
+        let previous_epoch = guard.epoch;
+        let new_epoch = previous_epoch
+            .checked_add(1)
+            .context("Cluster key epoch overflow")?;
+        guard.secret = trimmed;
+        guard.epoch = new_epoch;
+        self.epoch.store(new_epoch, Ordering::SeqCst);
+        let _ = self.epoch_tx.send(new_epoch);
+        let active_prior = self.active_sessions_before_epoch(new_epoch);
+        Ok(RotationResult {
+            previous_epoch,
+            epoch: new_epoch,
+            revoked_sessions: active_prior,
+        })
+    }
+
+    /// Serialized rotation with a bounded drain barrier awaiting teardown of all
+    /// sessions authenticated under older epochs.
+    pub async fn rotate_and_drain(
+        &self,
+        new_key: SecretBytes,
+        drain_timeout: Duration,
+    ) -> Result<RotationResult> {
+        let _guard = self.rotation_lock.lock().await;
+        let revoked_before = self.revoked_sessions.load(Ordering::SeqCst);
+        let mut res = self.rotate(new_key)?;
+        let prior_active = res.revoked_sessions;
+        let deadline = Instant::now() + drain_timeout;
+
+        while self.active_sessions_before_epoch(res.epoch) > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = self.drain_notify.notified() => {}
+                _ = tokio::time::sleep(deadline - now) => break,
+            }
+        }
+
+        let revoked_delta = self
+            .revoked_sessions
+            .load(Ordering::SeqCst)
+            .saturating_sub(revoked_before) as usize;
+        res.revoked_sessions = revoked_delta.max(prior_active);
+        Ok(res)
+    }
+}
+
+/// Resolves once `epoch_rx` observes an epoch strictly newer than `session_epoch`.
+pub async fn wait_for_epoch_advance(epoch_rx: &mut watch::Receiver<u64>, session_epoch: u64) {
+    if session_epoch == 0 {
+        std::future::pending::<()>().await;
+        return;
+    }
+    if *epoch_rx.borrow() > session_epoch {
+        return;
+    }
+    loop {
+        if epoch_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+        if *epoch_rx.borrow() > session_epoch {
+            return;
+        }
+    }
+}
+
 /// Authenticated, encrypted TCP channel between AeroMESH cluster peers.
 pub struct SecureTcpChannel {
     stream: TcpStream,
@@ -312,6 +584,7 @@ pub struct SecureTcpChannel {
     req_bind: [u8; 32],
     resp_bind: [u8; 32],
     remote_peer_id: String,
+    session_epoch: u64,
     write_buf: BytesMut,
 }
 
@@ -326,6 +599,29 @@ impl SecureTcpChannel {
             &std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default(),
         );
         Self::connect_with_config(stream, &default_secret, &local_id, &allowed_ids, &scoped).await
+    }
+
+    /// Performs the initiator side of AMSH against a live [`ClusterKeyState`],
+    /// binding this channel to the matched key epoch.
+    pub async fn connect_with_key_state(
+        stream: TcpStream,
+        default_role: &str,
+        key_state: &ClusterKeyState,
+    ) -> Result<Self> {
+        let (default_secret, session_epoch) = key_state.snapshot_secret_string()?;
+        let local_id = resolve_local_peer_id(default_role);
+        let allowed_ids = resolve_allowed_peer_ids();
+        let scoped =
+            parse_scoped_peer_secrets(&std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default());
+        let mut ch =
+            Self::connect_with_config(stream, &default_secret, &local_id, &allowed_ids, &scoped)
+                .await?;
+        if key_state.epoch() > session_epoch {
+            ch.shutdown().await;
+            bail!("Cluster key rotated during handshake; aborting stale session");
+        }
+        ch.session_epoch = session_epoch;
+        Ok(ch)
     }
 
     pub async fn connect_with_config(
@@ -436,8 +732,31 @@ impl SecureTcpChannel {
             req_bind: keys.req_bind,
             resp_bind: keys.resp_bind,
             remote_peer_id: server_id,
+            session_epoch: 0,
             write_buf: BytesMut::with_capacity(64 * 1024),
         })
+    }
+
+    /// Performs the responder (worker) side of AMSH against a live [`ClusterKeyState`],
+    /// binding the session to the matched key epoch and aborting if rotation occurs mid-handshake.
+    pub async fn accept_with_key_state(
+        stream: TcpStream,
+        key_state: &ClusterKeyState,
+    ) -> Result<Self> {
+        let (default_secret, session_epoch) = key_state.snapshot_secret_string()?;
+        let local_id = resolve_local_peer_id("worker");
+        let allowed_ids = resolve_allowed_peer_ids();
+        let scoped =
+            parse_scoped_peer_secrets(&std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default());
+        let mut ch =
+            Self::accept_with_config(stream, &default_secret, &local_id, &allowed_ids, &scoped)
+                .await?;
+        if key_state.epoch() > session_epoch {
+            ch.shutdown().await;
+            bail!("Cluster key rotated during worker handshake; rejecting stale session");
+        }
+        ch.session_epoch = session_epoch;
+        Ok(ch)
     }
 
     /// Performs the responder (worker) side of the AMSH handshake using environment configuration.
@@ -556,8 +875,13 @@ impl SecureTcpChannel {
             req_bind: keys.req_bind,
             resp_bind: keys.resp_bind,
             remote_peer_id: client_id,
+            session_epoch: 0,
             write_buf: BytesMut::with_capacity(64 * 1024),
         })
+    }
+
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch
     }
 
     pub fn req_binding_token(&self) -> [u8; 32] {
@@ -725,6 +1049,38 @@ impl SecureTcpChannel {
             "Trailing bytes after TokenResponseFrame in encrypted record"
         );
         Ok(resp)
+    }
+
+    pub async fn read_activation_with_epoch(
+        &mut self,
+        epoch_rx: &mut watch::Receiver<u64>,
+        session_epoch: u64,
+    ) -> Result<ActivationFrame> {
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_for_epoch_advance(epoch_rx, session_epoch) => Err(anyhow::anyhow!("Session revoked by cluster key rotation")),
+            res = self.read_activation() => res,
+        };
+        if outcome.is_err() {
+            self.shutdown().await;
+        }
+        outcome
+    }
+
+    pub async fn read_token_response_with_epoch(
+        &mut self,
+        epoch_rx: &mut watch::Receiver<u64>,
+        session_epoch: u64,
+    ) -> Result<TokenResponseFrame> {
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_for_epoch_advance(epoch_rx, session_epoch) => Err(anyhow::anyhow!("Session revoked by cluster key rotation")),
+            res = self.read_token_response() => res,
+        };
+        if outcome.is_err() {
+            self.shutdown().await;
+        }
+        outcome
     }
 
     pub async fn shutdown(&mut self) {
@@ -1083,5 +1439,116 @@ mod tests {
         .await;
         assert!(cli_res3.is_ok());
         assert!(srv_res3.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_cluster_key_state_verify_rotate_and_session_revocation() {
+        let srv_state = Arc::new(ClusterKeyState::new("cluster-key-v1"));
+        let cli_v1_state = Arc::new(ClusterKeyState::new("cluster-key-v1"));
+        let cli_v2_state = Arc::new(ClusterKeyState::new("cluster-key-v2"));
+
+        assert_eq!(srv_state.verify(b"cluster-key-v1"), Some(1));
+        assert_eq!(srv_state.verify(b"cluster-key-v2"), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_state_clone = srv_state.clone();
+        let server_task = tokio::spawn(async move {
+            // Peer A authenticates under epoch 1 and stays idle/open during rotation.
+            let (sock1, _) = listener.accept().await.unwrap();
+            let mut ch1 = SecureTcpChannel::accept_with_key_state(sock1, &srv_state_clone)
+                .await
+                .unwrap();
+            assert_eq!(ch1.session_epoch(), 1);
+            let mut rx1 = srv_state_clone.subscribe();
+            let lease1 = srv_state_clone.register_session(ch1.session_epoch());
+
+            let frame = ch1
+                .read_activation_with_epoch(&mut rx1, ch1.session_epoch())
+                .await
+                .unwrap();
+            assert_eq!(frame.to_f32_vec().unwrap(), vec![3.0f32; 4]);
+            ch1.write_token_response(&TokenResponseFrame {
+                session_id: 1,
+                sequence_id: 0,
+                token_id: 7,
+                is_eos: false,
+                token_text: "ok".into(),
+                eval_time_ms: 1.0,
+            })
+            .await
+            .unwrap();
+
+            // Wait on next activation: rotation must abort this live session immediately.
+            let err = ch1
+                .read_activation_with_epoch(&mut rx1, ch1.session_epoch())
+                .await
+                .expect_err("Rotating cluster key must abort open v1 session");
+            lease1.mark_revoked();
+            drop(lease1);
+            assert!(err.to_string().contains("revoked"));
+
+            // New connection with v1 must fail.
+            let (sock_bad, _) = listener.accept().await.unwrap();
+            assert!(
+                SecureTcpChannel::accept_with_key_state(sock_bad, &srv_state_clone)
+                    .await
+                    .is_err()
+            );
+
+            // New connection with v2 succeeds at epoch 2.
+            let (sock2, _) = listener.accept().await.unwrap();
+            let ch2 = SecureTcpChannel::accept_with_key_state(sock2, &srv_state_clone)
+                .await
+                .unwrap();
+            assert_eq!(ch2.session_epoch(), 2);
+        });
+
+        let sock_a = TcpStream::connect(addr).await.unwrap();
+        let mut ch_a =
+            SecureTcpChannel::connect_with_key_state(sock_a, "coordinator", &cli_v1_state)
+                .await
+                .unwrap();
+        let ping = ActivationFrame::from_f32_matrix(1, 0, 1, 0, 4, &[3.0f32; 4], 0);
+        ch_a.write_activation(&ping).await.unwrap();
+        let resp = ch_a.read_token_response().await.unwrap();
+        assert_eq!(resp.token_id, 7);
+
+        // Rotate while ch_a is still open and holding lease1.
+        let rot = srv_state
+            .rotate_and_drain(
+                SecretBytes::from_str_trimmed("cluster-key-v2"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot.previous_epoch, 1);
+        assert_eq!(rot.epoch, 2);
+        assert!(rot.revoked_sessions >= 1);
+        assert_eq!(srv_state.verify(b"cluster-key-v1"), None);
+        assert_eq!(srv_state.verify(b"cluster-key-v2"), Some(2));
+
+        // Peer A cannot send another frame on the revoked connection.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = ch_a.write_activation(&ping).await;
+        assert!(ch_a.read_token_response().await.is_err());
+
+        // Attempt new connection with stale key v1 -> rejected.
+        let sock_stale = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            SecureTcpChannel::connect_with_key_state(sock_stale, "coordinator", &cli_v1_state)
+                .await
+                .is_err()
+        );
+
+        // Attempt new connection with rotated key v2 -> accepted.
+        let sock_b = TcpStream::connect(addr).await.unwrap();
+        let ch_b = SecureTcpChannel::connect_with_key_state(sock_b, "coordinator", &cli_v2_state)
+            .await
+            .unwrap();
+        assert_eq!(ch_b.session_epoch(), 2);
+
+        server_task.await.unwrap();
     }
 }

@@ -761,10 +761,19 @@ async fn main() -> Result<()> {
                     println!("  Zero-Weight wire: 0.0 MB transferred (Local Loopback)");
                     println!("========================================================\n");
 
-                    // Spawn worker in background task
+                    let shared_key_state =
+                        std::sync::Arc::new(aeromesh_core::ClusterKeyState::from_env());
+                    let worker_key_state = shared_key_state.clone();
+
+                    // Spawn worker in background task sharing the live ClusterKeyState
                     let worker_model = model_path.clone();
                     tokio::spawn(async move {
-                        match PipelineWorkerService::new(&worker_model, worker_slice, worker_ngl) {
+                        match PipelineWorkerService::new_with_key_state(
+                            &worker_model,
+                            worker_slice,
+                            worker_ngl,
+                            worker_key_state,
+                        ) {
                             Ok(service) => {
                                 if let Err(e) = service.run_server("127.0.0.1", worker_port).await {
                                     warn!(error = %e, "Local worker server exited with error");
@@ -814,11 +823,12 @@ async fn main() -> Result<()> {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "aeromesh-model".to_string());
 
-                    let client = PipelineCoordinatorClient::new(
+                    let client = PipelineCoordinatorClient::new_with_key_state(
                         &model_path,
                         vec![worker_addr],
                         Some(coord_slice),
                         coord_ngl,
+                        shared_key_state,
                     )?;
                     let server = PipelineHttpServer::new(client, model_name);
                     server.run(&bind, api_port).await?;

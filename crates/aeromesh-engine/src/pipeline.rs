@@ -1,16 +1,17 @@
 use anyhow::{bail, ensure, Context, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tracing::{error, info, warn};
 
 use aeromesh_core::{
-    constant_time_eq, ActivationDtype, ActivationFrame, HandshakeRequest, HandshakeResponse,
-    PipelineTransport, PipelineTransportFactory, SecureTcpChannel, ShmPipelineTransport,
-    TokenResponseFrame, FLAG_CLEAR_KV, FLAG_IS_PROMPT,
+    constant_time_eq, wait_for_epoch_advance, ActivationDtype, ActivationFrame, ClusterKeyState,
+    HandshakeRequest, HandshakeResponse, PipelineTransport, PipelineTransportFactory, SecretBytes,
+    SecureTcpChannel, SessionLease, ShmPipelineTransport, TokenResponseFrame, FLAG_CLEAR_KV,
+    FLAG_IS_PROMPT,
 };
 
 use crate::slice_loader::{
@@ -36,10 +37,119 @@ pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
 // Worker Service (Zero-Weight Pipeline Stage 2 Compute Engine)
 // ---------------------------------------------------------------------------
 
+pub const SUPERVISOR_TOKEN_HEADER: &str = "x-aeromesh-supervisor-token";
+pub const DEFAULT_ROTATION_DRAIN_MS: u64 = 2000;
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RotateClusterKeyRequest {
+    pub new_secret: String,
+    #[serde(default)]
+    pub drain_timeout_ms: Option<u64>,
+}
+
+/// Validates loopback peer + per-spawn supervisor control token and rotates `key_state`,
+/// awaiting teardown of all pre-rotation sessions up to `drain_timeout_ms`.
+pub async fn execute_supervisor_rotation(
+    key_state: &ClusterKeyState,
+    headers: &axum::http::HeaderMap,
+    peer_ip: Option<IpAddr>,
+    expected_supervisor_token: &str,
+    req: &RotateClusterKeyRequest,
+) -> std::result::Result<(u64, usize), (axum::http::StatusCode, serde_json::Value)> {
+    if let Some(ip) = peer_ip {
+        if !ip.is_loopback() {
+            return Err((
+                axum::http::StatusCode::FORBIDDEN,
+                serde_json::json!({ "ok": false, "error": "Supervisor control endpoint is loopback-only" }),
+            ));
+        }
+    }
+    let expected = expected_supervisor_token.trim();
+    if expected.is_empty() {
+        return Err((
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({ "ok": false, "error": "Supervisor control token is not configured" }),
+        ));
+    }
+    let presented = headers
+        .get(SUPERVISOR_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if presented.is_empty() || !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        return Err((
+            axum::http::StatusCode::UNAUTHORIZED,
+            serde_json::json!({ "ok": false, "error": "Invalid supervisor control token" }),
+        ));
+    }
+    let drain_ms = req
+        .drain_timeout_ms
+        .unwrap_or(DEFAULT_ROTATION_DRAIN_MS)
+        .clamp(100, 15_000);
+    match key_state
+        .rotate_and_drain(
+            SecretBytes::from_str_trimmed(&req.new_secret),
+            Duration::from_millis(drain_ms),
+        )
+        .await
+    {
+        Ok(res) => Ok((res.epoch, res.revoked_sessions)),
+        Err(e) => Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            serde_json::json!({ "ok": false, "error": e.to_string() }),
+        )),
+    }
+}
+
+#[derive(Clone)]
+struct WorkerControlState {
+    key_state: Arc<ClusterKeyState>,
+    supervisor_token: String,
+}
+
+async fn handle_worker_rotate_control(
+    axum::extract::State(st): axum::extract::State<WorkerControlState>,
+    peer_info: Option<axum::extract::ConnectInfo<SocketAddr>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<RotateClusterKeyRequest>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let peer_ip = peer_info.map(|c| c.0.ip());
+    match execute_supervisor_rotation(&st.key_state, &headers, peer_ip, &st.supervisor_token, &req)
+        .await
+    {
+        Ok((epoch, revoked_sessions)) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "epoch": epoch,
+                "revoked_sessions": revoked_sessions,
+            })),
+        ),
+        Err((status, payload)) => (status, axum::Json(payload)),
+    }
+}
+
+/// Builds the loopback supervisor control router for standalone worker processes.
+pub fn build_worker_control_router(
+    key_state: Arc<ClusterKeyState>,
+    supervisor_token: String,
+) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/internal/rotate-cluster-key",
+            axum::routing::post(handle_worker_rotate_control),
+        )
+        .with_state(WorkerControlState {
+            key_state,
+            supervisor_token,
+        })
+}
+
 pub struct PipelineWorkerService {
     pub model_path: PathBuf,
     pub slice_config: LayerSliceConfig,
     pub instance: Arc<Mutex<LlamaPipelineInstance>>,
+    pub key_state: Arc<ClusterKeyState>,
 }
 
 /// Resolves the configured GPU offload layer count from `AEROMESH_NGL`,
@@ -60,6 +170,20 @@ impl PipelineWorkerService {
         model_path: P,
         slice_config: LayerSliceConfig,
         n_gpu_layers: i32,
+    ) -> Result<Self> {
+        Self::new_with_key_state(
+            model_path,
+            slice_config,
+            n_gpu_layers,
+            Arc::new(ClusterKeyState::from_env()),
+        )
+    }
+
+    pub fn new_with_key_state<P: AsRef<Path>>(
+        model_path: P,
+        slice_config: LayerSliceConfig,
+        n_gpu_layers: i32,
+        key_state: Arc<ClusterKeyState>,
     ) -> Result<Self> {
         let path_ref = model_path.as_ref();
         let target_model_path = if path_ref.to_string_lossy().contains("_stage") {
@@ -87,7 +211,12 @@ impl PipelineWorkerService {
             model_path: target_model_path,
             slice_config,
             instance: Arc::new(Mutex::new(instance)),
+            key_state,
         })
+    }
+
+    pub fn key_state(&self) -> Arc<ClusterKeyState> {
+        self.key_state.clone()
     }
 
     pub async fn run_server(&self, host: &str, port: u16) -> Result<()> {
@@ -203,16 +332,54 @@ impl PipelineWorkerService {
             });
         }
 
+        // Spawn loopback-only supervisor control endpoint when launched under a parent supervisor.
+        if let (Ok(ctrl_bind), Ok(sup_token)) = (
+            std::env::var("AEROMESH_CONTROL_BIND"),
+            std::env::var("AEROMESH_SUPERVISOR_TOKEN"),
+        ) {
+            let ctrl_bind = ctrl_bind.trim().to_string();
+            let sup_token = sup_token.trim().to_string();
+            if !ctrl_bind.is_empty() && !sup_token.is_empty() {
+                if let Ok(ctrl_addr) = ctrl_bind.parse::<SocketAddr>() {
+                    if ctrl_addr.ip().is_loopback() {
+                        let ks = self.key_state.clone();
+                        tokio::spawn(async move {
+                            match TcpListener::bind(ctrl_addr).await {
+                                Ok(ctrl_listener) => {
+                                    info!(addr = %ctrl_addr, "🔐 Worker loopback supervisor control endpoint listening");
+                                    let router = build_worker_control_router(ks, sup_token);
+                                    let _ = axum::serve(
+                                        ctrl_listener,
+                                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    warn!(addr = %ctrl_addr, error = %e, "Failed to bind worker supervisor control listener");
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
         loop {
             let (socket, peer_addr) = listener.accept().await?;
             aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&socket);
             let instance_clone = self.instance.clone();
             let slice_clone = self.slice_config.clone();
+            let key_state_clone = self.key_state.clone();
 
             tokio::spawn(async move {
-                if let Err(e) =
-                    handle_coordinator_connection(socket, peer_addr, instance_clone, slice_clone)
-                        .await
+                if let Err(e) = handle_coordinator_connection(
+                    socket,
+                    peer_addr,
+                    instance_clone,
+                    slice_clone,
+                    key_state_clone,
+                )
+                .await
                 {
                     error!(peer = %peer_addr, error = %e, "Pipeline worker connection closed with error");
                 }
@@ -350,14 +517,18 @@ async fn establish_peer_stage(
     target: &str,
     role: &str,
     req: HandshakeRequest,
+    key_state: &ClusterKeyState,
 ) -> Result<(SecureTcpChannel, HandshakeResponse)> {
     let stream = tokio::time::timeout(SOCKET_TIMEOUT, TcpStream::connect(target))
         .await
         .map_err(|_| anyhow::anyhow!("TCP connect timed out"))??;
     aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&stream);
-    let channel = tokio::time::timeout(SOCKET_TIMEOUT, SecureTcpChannel::connect(stream, role))
-        .await
-        .map_err(|_| anyhow::anyhow!("AMSH mutual authentication timed out"))??;
+    let channel = tokio::time::timeout(
+        SOCKET_TIMEOUT,
+        SecureTcpChannel::connect_with_key_state(stream, role, key_state),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("AMSH mutual authentication timed out"))??;
     establish_peer_stage_on_channel(channel, req).await
 }
 
@@ -366,9 +537,15 @@ async fn handle_coordinator_connection(
     peer_addr: SocketAddr,
     instance: Arc<Mutex<LlamaPipelineInstance>>,
     slice_config: LayerSliceConfig,
+    key_state: Arc<ClusterKeyState>,
 ) -> Result<()> {
-    // Step 1: Establish nonce-bound mutually authenticated encrypted channel (rejects unencrypted / legacy static-token AHSK peers).
-    let mut channel = match tokio::time::timeout(SOCKET_TIMEOUT, SecureTcpChannel::accept(socket)).await {
+    // Step 1: Authenticate against live ClusterKeyState (binds session_epoch atomically).
+    let mut channel = match tokio::time::timeout(
+        SOCKET_TIMEOUT,
+        SecureTcpChannel::accept_with_key_state(socket, &key_state),
+    )
+    .await
+    {
         Ok(Ok(ch)) => ch,
         Ok(Err(e)) => {
             warn!(peer = %peer_addr, error = %e, "🚨 Rejected pipeline peer during AMSH mutual authentication");
@@ -380,6 +557,10 @@ async fn handle_coordinator_connection(
         }
     };
 
+    let session_epoch = channel.session_epoch();
+    let mut epoch_rx = key_state.subscribe();
+    let session_lease: SessionLease = key_state.register_session(session_epoch);
+
     let mut current_slice = slice_config.clone();
     let mut downstream_channel: Option<SecureTcpChannel> = None;
     let mut downstream_peer_str = String::new();
@@ -387,12 +568,21 @@ async fn handle_coordinator_connection(
     let mut current_total_stages: u8 = 2;
 
     {
-        let req = match recv_verified_handshake_request(&mut channel).await {
-            Ok(req) => req,
-            Err(e) => {
-                warn!(peer = %peer_addr, error = %e, "🚨 Rejected encrypted HandshakeRequest");
-                reject_and_close(&mut channel, e.to_string()).await;
+        let req = tokio::select! {
+            biased;
+            _ = wait_for_epoch_advance(&mut epoch_rx, session_epoch) => {
+                session_lease.mark_revoked();
+                channel.shutdown().await;
+                warn!(peer = %peer_addr, session_epoch = session_epoch, "Session revoked by cluster key rotation during handshake");
                 return Ok(());
+            }
+            res = recv_verified_handshake_request(&mut channel) => match res {
+                Ok(req) => req,
+                Err(e) => {
+                    warn!(peer = %peer_addr, error = %e, "🚨 Rejected encrypted HandshakeRequest");
+                    reject_and_close(&mut channel, e.to_string()).await;
+                    return Ok(());
+                }
             }
         };
 
@@ -487,7 +677,17 @@ async fn handle_coordinator_connection(
                     checksum_prefix: req.checksum_prefix.clone(),
                 };
 
-                match establish_peer_stage(next_peer_addr, "worker-relay", downstream_req).await {
+                let relay_outcome = tokio::select! {
+                    biased;
+                    _ = wait_for_epoch_advance(&mut epoch_rx, session_epoch) => {
+                        session_lease.mark_revoked();
+                        channel.shutdown().await;
+                        return Ok(());
+                    }
+                    res = establish_peer_stage(next_peer_addr, "worker-relay", downstream_req, &key_state) => res,
+                };
+
+                match relay_outcome {
                     Ok((ds_ch, _)) => {
                         info!(
                             next_peer = next_peer_addr,
@@ -526,11 +726,24 @@ async fn handle_coordinator_connection(
     let mut out_act_buf = Vec::new();
 
     loop {
-        let frame_fut = channel.read_activation();
-        let frame = match tokio::time::timeout(Duration::from_secs(3600), frame_fut).await {
+        let frame_res = tokio::time::timeout(
+            Duration::from_secs(3600),
+            channel.read_activation_with_epoch(&mut epoch_rx, session_epoch),
+        )
+        .await;
+        let frame = match frame_res {
             Ok(Ok(f)) => f,
-            Ok(Err(_)) => break,
-            Err(_) => break,
+            Ok(Err(_)) | Err(_) => {
+                if *epoch_rx.borrow() > session_epoch {
+                    session_lease.mark_revoked();
+                    warn!(peer = %peer_addr, session_epoch = session_epoch, "Closed active worker session on cluster key rotation");
+                }
+                if let Some(ref mut ds) = downstream_channel {
+                    ds.shutdown().await;
+                }
+                channel.shutdown().await;
+                break;
+            }
         };
 
         let start_time = Instant::now();
@@ -633,10 +846,26 @@ async fn handle_coordinator_connection(
                 frame.header.flags,
             );
 
+            if *epoch_rx.borrow() > session_epoch {
+                session_lease.mark_revoked();
+                ds.shutdown().await;
+                channel.shutdown().await;
+                bail!("Intermediate session revoked by cluster key rotation");
+            }
             ds.write_activation(&next_frame).await?;
 
-            // Await encrypted TokenResponseFrame from downstream
-            let token_resp = ds.read_token_response().await?;
+            // Await encrypted TokenResponseFrame from downstream (aborts on rotation)
+            let token_resp = match ds.read_token_response_with_epoch(&mut epoch_rx, session_epoch).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if *epoch_rx.borrow() > session_epoch {
+                        session_lease.mark_revoked();
+                    }
+                    ds.shutdown().await;
+                    channel.shutdown().await;
+                    return Err(e);
+                }
+            };
 
             // Forward TokenResponseFrame back upstream over encrypted channel
             channel.write_token_response(&token_resp).await?;
@@ -745,6 +974,7 @@ pub struct PipelineCoordinatorClient {
     /// chosen at model load.
     pub sampling: Option<SamplingParams>,
     pub abort_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub key_state: Arc<ClusterKeyState>,
 }
 
 impl PipelineCoordinatorClient {
@@ -753,6 +983,22 @@ impl PipelineCoordinatorClient {
         worker_addrs: Vec<SocketAddr>,
         custom_slice: Option<LayerSliceConfig>,
         n_gpu_layers: i32,
+    ) -> Result<Self> {
+        Self::new_with_key_state(
+            model_path,
+            worker_addrs,
+            custom_slice,
+            n_gpu_layers,
+            Arc::new(ClusterKeyState::from_env()),
+        )
+    }
+
+    pub fn new_with_key_state<P: AsRef<Path>>(
+        model_path: P,
+        worker_addrs: Vec<SocketAddr>,
+        custom_slice: Option<LayerSliceConfig>,
+        n_gpu_layers: i32,
+        key_state: Arc<ClusterKeyState>,
     ) -> Result<Self> {
         let path_ref = model_path.as_ref();
         let loader = GgufSliceLoader::open(path_ref)?;
@@ -813,7 +1059,18 @@ impl PipelineCoordinatorClient {
             target_dtype: activation_dtype_from_env(),
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state,
         })
+    }
+
+    /// Gracefully shuts down and drops any cached remote worker connection (used on key rotation).
+    pub async fn revoke_transport(&mut self) {
+        if let Some(PipelineTransport::Tcp(mut tcp)) = self.transport.take() {
+            tcp.shutdown().await;
+        } else {
+            self.transport = None;
+        }
+        self.last_rtt_ms = None;
     }
 
     /// Records the sampling configuration for the next generation.
@@ -1037,11 +1294,7 @@ impl PipelineCoordinatorClient {
         }
 
         // Remote TCP Connection & AMSH Mutual-Authentication Handshake Execution
-        if std::env::var("AEROMESH_WORKER_SECRET")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
+        if self.key_state.epoch() == 0 {
             warn!(worker = %target_worker, "🚨 AEROMESH_WORKER_SECRET is not set; skipping remote worker handshake");
             return Ok(());
         }
@@ -1083,7 +1336,14 @@ impl PipelineCoordinatorClient {
             checksum_prefix: "aeromesh-p2p".to_string(),
         };
 
-        match establish_peer_stage(&target_worker.to_string(), "coordinator", req).await {
+        match establish_peer_stage(
+            &target_worker.to_string(),
+            "coordinator",
+            req,
+            &self.key_state,
+        )
+        .await
+        {
             Ok((channel, _resp)) => {
                 let measured_rtt =
                     (connect_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
@@ -1091,11 +1351,15 @@ impl PipelineCoordinatorClient {
                 info!(
                     worker = %target_worker,
                     remote_id = %channel.remote_peer_id(),
+                    epoch = channel.session_epoch(),
                     rtt_ms = measured_rtt,
                     "✅ Handshake verified with nonce-bound mutual authentication. Connected to remote Stage 2 Worker via Encrypted Tuned TCP Socket"
                 );
                 self.transport = Some(PipelineTransport::Tcp(
-                    aeromesh_core::TcpPipelineTransport::new(channel),
+                    aeromesh_core::TcpPipelineTransport::new_with_key_state(
+                        channel,
+                        &self.key_state,
+                    ),
                 ));
             }
             Err(e) => {
@@ -1659,9 +1923,11 @@ mod tests_pipeline_safety {
             hidden_dim: 128,
             total_layers: 1,
             transport: None,
+            last_rtt_ms: None,
             target_dtype: ActivationDtype::RawF32,
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: Arc::new(ClusterKeyState::from_env()),
         };
 
         assert!(!client.is_ready());
@@ -1682,9 +1948,11 @@ mod tests_pipeline_safety {
             hidden_dim: 128,
             total_layers: 1,
             transport: None,
+            last_rtt_ms: None,
             target_dtype: ActivationDtype::RawF32,
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: Arc::new(ClusterKeyState::from_env()),
         };
 
         let res = client
@@ -1709,9 +1977,11 @@ mod tests_pipeline_safety {
             hidden_dim: 128,
             total_layers: 1,
             transport: None,
+            last_rtt_ms: None,
             target_dtype: ActivationDtype::RawF32,
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: Arc::new(ClusterKeyState::from_env()),
         };
 
         let res = client.switch_model("completely_non_existent_model_file.gguf");
@@ -1736,9 +2006,11 @@ mod tests_pipeline_safety {
             hidden_dim: 128,
             total_layers: 1,
             transport: None,
+            last_rtt_ms: None,
             target_dtype: ActivationDtype::RawF32,
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: Arc::new(ClusterKeyState::from_env()),
         };
         assert_eq!(client_with_instance.n_ctx(), 512);
 
@@ -1751,9 +2023,11 @@ mod tests_pipeline_safety {
             hidden_dim: 128,
             total_layers: 1,
             transport: None,
+            last_rtt_ms: None,
             target_dtype: ActivationDtype::RawF32,
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            key_state: Arc::new(ClusterKeyState::from_env()),
         };
         assert_eq!(client_without_instance.n_ctx(), 4096);
     }
@@ -2025,5 +2299,107 @@ mod tests_worker_auth {
             .unwrap_err()
             .to_string()
             .contains("channel-bound handshake token mismatch"));
+    }
+}
+
+#[cfg(test)]
+mod tests_key_rotation {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn test_worker_control_endpoint_isolation_and_live_session_revocation() {
+        let key_state = Arc::new(ClusterKeyState::new("key_v1"));
+        let sup_token = "supervisor-only-secret-token".to_string();
+        let ctrl_router = build_worker_control_router(key_state.clone(), sup_token.clone());
+
+        // Control endpoint rejects old/new cluster keys and wrong tokens
+        for bad_tok in ["key_v1", "key_v2", "wrong-token", ""] {
+            let mut builder = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/internal/rotate-cluster-key")
+                .header(axum::http::header::CONTENT_TYPE, "application/json");
+            if !bad_tok.is_empty() {
+                builder = builder.header(SUPERVISOR_TOKEN_HEADER, bad_tok);
+            }
+            let req = builder
+                .body(axum::body::Body::from(r#"{"new_secret":"key_v2"}"#))
+                .unwrap();
+            let resp = ctrl_router.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "Cluster key or bad token '{}' must not access supervisor rotation control",
+                bad_tok
+            );
+        }
+
+        // Open an active session with key_v1 bound to SessionLease + epoch watch
+        let cli_v1 = Arc::new(ClusterKeyState::new("key_v1"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let ks_srv = key_state.clone();
+        let worker_conn = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ch = SecureTcpChannel::accept_with_key_state(sock, &ks_srv)
+                .await
+                .unwrap();
+            let ep = ch.session_epoch();
+            let mut rx = ks_srv.subscribe();
+            let lease = ks_srv.register_session(ep);
+
+            let frame = ch.read_activation_with_epoch(&mut rx, ep).await.unwrap();
+            assert_eq!(frame.to_f32_vec().unwrap(), vec![2.5f32; 4]);
+            ch.write_token_response(&TokenResponseFrame {
+                session_id: 9,
+                sequence_id: 0,
+                token_id: 42,
+                is_eos: false,
+                token_text: "before_rot".to_string(),
+                eval_time_ms: 0.5,
+            })
+            .await
+            .unwrap();
+
+            let err = ch
+                .read_activation_with_epoch(&mut rx, ep)
+                .await
+                .expect_err("Rotating key via control endpoint must abort open v1 session");
+            lease.mark_revoked();
+            drop(lease);
+            err.to_string()
+        });
+
+        let sock_a = TcpStream::connect(addr).await.unwrap();
+        let mut ch_a = SecureTcpChannel::connect_with_key_state(sock_a, "coordinator", &cli_v1)
+            .await
+            .unwrap();
+        let frame = ActivationFrame::from_f32_matrix(9, 0, 1, 0, 4, &[2.5f32; 4], 0);
+        ch_a.write_activation(&frame).await.unwrap();
+        assert_eq!(ch_a.read_token_response().await.unwrap().token_id, 42);
+
+        // Rotate via supervisor control endpoint
+        let rot_req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/internal/rotate-cluster-key")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(SUPERVISOR_TOKEN_HEADER, sup_token.as_str())
+            .body(axum::body::Body::from(r#"{"new_secret":"key_v2"}"#))
+            .unwrap();
+        let rot_resp = ctrl_router.oneshot(rot_req).await.unwrap();
+        assert_eq!(rot_resp.status(), axum::http::StatusCode::OK);
+        let rot_bytes = axum::body::to_bytes(rot_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rot_json: serde_json::Value = serde_json::from_slice(&rot_bytes).unwrap();
+        assert_eq!(rot_json["ok"], true);
+        assert_eq!(rot_json["epoch"], 2);
+        assert!(rot_json["revoked_sessions"].as_u64().unwrap_or(0) >= 1);
+
+        let worker_err = worker_conn.await.unwrap();
+        assert!(worker_err.contains("revoked"));
+        assert_eq!(key_state.verify(b"key_v1"), None);
+        assert_eq!(key_state.verify(b"key_v2"), Some(2));
     }
 }

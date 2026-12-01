@@ -40,9 +40,14 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 struct RuntimeProcess {
     role: String,
     model: String,
+    model_arg: String,
     peers: String,
     child: Option<Child>,
     job: Option<SafeProcessJob>,
+    worker_id: String,
+    control_url: Option<String>,
+    supervisor_token: Option<String>,
+    key_epoch: u64,
     logs: Arc<Mutex<Vec<String>>>,
 }
 
@@ -324,17 +329,58 @@ fn push_log(logs: &Arc<Mutex<Vec<String>>>, line: String) {
     }
 }
 
-fn stop_child_runtime(rt: &mut RuntimeProcess) {
-    if let Some(mut old) = rt.child.take() {
-        let _ = Command::new("taskkill")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/F", "/T", "/PID", &old.id().to_string()])
-            .output();
-        let _ = old.kill();
-        let _ = old.wait();
+fn pick_free_loopback_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to reserve loopback control port: {}", e))?;
+    listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("Failed to read reserved control port: {}", e))
+}
+
+fn read_latest_persisted_env_var(key: &str) -> Option<String> {
+    for candidate in aeromesh_core::env_search_paths() {
+        if candidate.is_file() {
+            if let Ok(content) = fs::read_to_string(&candidate) {
+                let prefix = format!("{}=", key);
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with(&prefix) {
+                        let val = trimmed[prefix.len()..]
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string();
+                        if !val.is_empty() {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            break;
+        }
     }
-    // Dropping the Job Object immediately guarantees kernel reclamation of any nested processes/VRAM
-    rt.job.take();
+    env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn stop_child_runtime(rt: &mut RuntimeProcess) -> bool {
+    let mut exited = true;
+    if let Some(mut old) = rt.child.take() {
+        exited = aeromesh_engine::terminate_child_process(&mut old);
+        if !exited {
+            rt.child = Some(old);
+        }
+    }
+    if exited {
+        // Dropping the Job Object immediately guarantees kernel reclamation of any nested processes/VRAM
+        rt.job.take();
+        rt.control_url = None;
+        rt.supervisor_token = None;
+    }
+    exited
 }
 
 fn validate_peers_list(raw_peers: &str) -> Result<String, String> {
@@ -373,7 +419,9 @@ fn spawn_role_process(
         .map_err(|e| e.to_string())?;
     let model_arg = model_path.to_string_lossy().to_string();
 
-    stop_child_runtime(rt);
+    if !stop_child_runtime(rt) {
+        return Err("Previous managed engine process refused to terminate".to_string());
+    }
 
     let engine_exe = [
         install_dir.join("aeromesh.exe"),
@@ -384,9 +432,40 @@ fn spawn_role_process(
     .find(|p| p.is_file())
     .unwrap_or_else(|| PathBuf::from("aeromesh.exe"));
 
+    let supervisor_token = generate_csprng_hex(32);
+    let mut control_bind: Option<String> = None;
+    let control_url = if role == "worker" {
+        let ctrl_port = pick_free_loopback_port()?;
+        let bind_str = format!("127.0.0.1:{}", ctrl_port);
+        control_bind = Some(bind_str.clone());
+        format!("http://{}/internal/rotate-cluster-key", bind_str)
+    } else {
+        "http://127.0.0.1:8080/internal/rotate-cluster-key".to_string()
+    };
+
+    let latest_worker_secret = read_latest_persisted_env_var("AEROMESH_WORKER_SECRET");
+    let latest_api_key = read_latest_persisted_env_var("AEROMESH_API_KEY");
+    let latest_epoch = read_latest_persisted_env_var("AEROMESH_KEY_EPOCH")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&e| e > 0)
+        .unwrap_or(1);
+
     let mut cmd = Command::new(&engine_exe);
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.current_dir(data_dir);
+    cmd.env("AEROMESH_SUPERVISOR_TOKEN", &supervisor_token);
+    if let Some(ref sec) = latest_worker_secret {
+        cmd.env("AEROMESH_WORKER_SECRET", sec);
+        env::set_var("AEROMESH_WORKER_SECRET", sec);
+    }
+    if let Some(ref api) = latest_api_key {
+        cmd.env("AEROMESH_API_KEY", api);
+    }
+    if let Some(ref bind_str) = control_bind {
+        cmd.env("AEROMESH_CONTROL_BIND", bind_str);
+    } else {
+        cmd.env_remove("AEROMESH_CONTROL_BIND");
+    }
     if role == "worker" {
         cmd.args([
             "start",
@@ -486,10 +565,14 @@ fn spawn_role_process(
     rt.model = model_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or(model_arg);
+        .unwrap_or_else(|| model_arg.clone());
+    rt.model_arg = model_arg;
     rt.peers = safe_peers;
     rt.child = Some(child);
     rt.job = job;
+    rt.control_url = Some(control_url);
+    rt.supervisor_token = Some(supervisor_token);
+    rt.key_epoch = latest_epoch;
     Ok(())
 }
 
@@ -1700,6 +1783,133 @@ fn build_local_cors_layer(port: u16) -> CorsLayer {
         .allow_headers(Any)
 }
 
+struct DesktopWorkerCoordinator {
+    install_dir: PathBuf,
+    data_dir: PathBuf,
+    runtime: Arc<Mutex<RuntimeProcess>>,
+}
+
+impl pairing::ManagedWorkerCoordinator for DesktopWorkerCoordinator {
+    fn coordinate_rotation<'a>(
+        &'a self,
+        new_secret: &'a str,
+        new_epoch: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Vec<pairing::ManagedWorkerRotationOutcome>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let snapshot = {
+                let mut rt = self.runtime.lock().unwrap();
+                let running = match rt.child.as_mut() {
+                    Some(ch) => matches!(ch.try_wait(), Ok(None)),
+                    None => false,
+                };
+                if !running {
+                    rt.child = None;
+                    rt.role = "idle".to_string();
+                    rt.control_url = None;
+                    rt.supervisor_token = None;
+                    return Vec::new();
+                }
+                (
+                    rt.worker_id.clone(),
+                    rt.role.clone(),
+                    rt.model_arg.clone(),
+                    rt.peers.clone(),
+                    rt.control_url.clone(),
+                    rt.supervisor_token.clone(),
+                )
+            };
+
+            let (worker_id, role, model_arg, peers, control_url, sup_token) = snapshot;
+            if let (Some(url), Some(tok)) = (control_url, sup_token) {
+                match pairing::dispatch_supervisor_rotation(&url, &tok, new_secret, 2500).await {
+                    Ok((_epoch, revoked_sessions)) => {
+                        let mut rt = self.runtime.lock().unwrap();
+                        rt.key_epoch = new_epoch;
+                        return vec![pairing::ManagedWorkerRotationOutcome {
+                            worker_id,
+                            role,
+                            method: "live_reload".to_string(),
+                            revoked_sessions,
+                            verified: true,
+                            error: None,
+                        }];
+                    }
+                    Err(e) => {
+                        let mut rt = self.runtime.lock().unwrap();
+                        push_log(
+                            &rt.logs,
+                            format!(
+                                "[AeroMesh Studio] Live rotation failed for managed process ({}); restarting with rotated key.",
+                                e
+                            ),
+                        );
+                    }
+                }
+            }
+
+            // Fail-closed fallback: terminate child (Job Object + taskkill) and respawn with fresh key.
+            let mut rt = self.runtime.lock().unwrap();
+            if !stop_child_runtime(&mut rt) {
+                return vec![pairing::ManagedWorkerRotationOutcome {
+                    worker_id,
+                    role,
+                    method: "failed_revocation".to_string(),
+                    revoked_sessions: 0,
+                    verified: false,
+                    error: Some("Failed to terminate managed worker holding stale secret".to_string()),
+                }];
+            }
+
+            if model_arg.is_empty() {
+                rt.key_epoch = new_epoch;
+                return vec![pairing::ManagedWorkerRotationOutcome {
+                    worker_id,
+                    role,
+                    method: "terminated".to_string(),
+                    revoked_sessions: 0,
+                    verified: true,
+                    error: None,
+                }];
+            }
+
+            match spawn_role_process(
+                &self.install_dir,
+                &self.data_dir,
+                &mut rt,
+                &role,
+                &model_arg,
+                &peers,
+            ) {
+                Ok(()) => {
+                    rt.key_epoch = new_epoch;
+                    vec![pairing::ManagedWorkerRotationOutcome {
+                        worker_id,
+                        role,
+                        method: "respawned".to_string(),
+                        revoked_sessions: 0,
+                        verified: true,
+                        error: None,
+                    }]
+                }
+                Err(e) => vec![pairing::ManagedWorkerRotationOutcome {
+                    worker_id,
+                    role,
+                    method: "failed_revocation".to_string(),
+                    revoked_sessions: 0,
+                    verified: false,
+                    error: Some(format!("Terminated old worker, but respawn failed: {}", e)),
+                }],
+            }
+        })
+    }
+}
+
 fn build_desktop_router(state: Arc<DesktopState>) -> Router {
     let cors = build_local_cors_layer(state.port);
 
@@ -1721,7 +1931,14 @@ fn build_desktop_router(state: Arc<DesktopState>) -> Router {
         .route("/api/models/download/cancel", post(model_hub::post_cancel_download))
         .with_state(hub_state);
 
-    let pair_state = pairing::PairingState::default();
+    let pair_state = pairing::PairingState {
+        coordinator: Some(Arc::new(DesktopWorkerCoordinator {
+            install_dir: state.install_dir.clone(),
+            data_dir: state.data_dir.clone(),
+            runtime: state.runtime.clone(),
+        })),
+        ..Default::default()
+    };
     let pairing_router = Router::new()
         .route("/api/cluster/pair/status", get(pairing::get_pair_status))
         .route("/api/cluster/pair/start", post(pairing::post_pair_start))
@@ -1800,10 +2017,15 @@ async fn main() -> anyhow::Result<()> {
 
     let runtime = Arc::new(Mutex::new(RuntimeProcess {
         role: "idle".to_string(),
-        model: default_model,
+        model: default_model.clone(),
+        model_arg: default_model,
         peers: String::new(),
         child: None,
         job: None,
+        worker_id: "desktop-local-0".to_string(),
+        control_url: None,
+        supervisor_token: None,
+        key_epoch: 1,
         logs: Arc::new(Mutex::new(vec![
             "[AeroMesh Studio] Ready. Select your node role (Coordinator, Worker, or Local Mesh) in the window.".to_string(),
         ])),
@@ -1883,9 +2105,14 @@ mod tests {
         let runtime = Arc::new(Mutex::new(RuntimeProcess {
             role: "idle".to_string(),
             model: "test.gguf".to_string(),
+            model_arg: "test.gguf".to_string(),
             peers: String::new(),
             child: None,
             job: None,
+            worker_id: "desktop-local-0".to_string(),
+            control_url: None,
+            supervisor_token: None,
+            key_epoch: 1,
             logs: Arc::new(Mutex::new(Vec::new())),
         }));
         Arc::new(DesktopState {
@@ -2068,6 +2295,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state_resp.status(), StatusCode::OK);
+
+        let rot_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cluster/pair/rotate")
+            .header(header::HOST, "127.0.0.1:7860")
+            .header(header::ORIGIN, "http://127.0.0.1:7860")
+            .header("x-aeromesh-operator-token", token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let rot_resp = build_desktop_router(state.clone())
+            .oneshot(rot_req)
+            .await
+            .unwrap();
+        assert_eq!(rot_resp.status(), StatusCode::OK);
+        let rot_body = axum::body::to_bytes(rot_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let rot_json: Value = serde_json::from_slice(&rot_body).unwrap();
+        assert_eq!(rot_json["status"], "completed");
+        assert!(rot_json["key_epoch"].as_u64().unwrap_or(0) >= 2);
+        assert!(rot_json["managed_workers"].is_array());
 
         let _ = fs::remove_dir_all(&tmp);
     }

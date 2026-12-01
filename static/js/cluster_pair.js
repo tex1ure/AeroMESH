@@ -679,17 +679,51 @@
     }
 
     state.confirmRotate = false;
+    if (dom.rotateBtn) {
+      dom.rotateBtn.disabled = true;
+      dom.rotateBtn.textContent = 'Rotating Key & Revoking Sessions...';
+    }
+    showFeedback('Rotating cluster key and revoking active sessions across managed workers...', 'info');
     try {
       const resp = await fetch(getApiUrl('/api/cluster/pair/rotate'), { method: 'POST' });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      const managed = Array.isArray(data.managed_workers) ? data.managed_workers : [];
+      const unmanaged = Array.isArray(data.unmanaged_peers_requiring_rejoin)
+        ? data.unmanaged_peers_requiring_rejoin
+        : [];
+      const revokedCount = managed.reduce((acc, w) => acc + (Number(w.revoked_sessions) || 0), 0);
+
+      if (!resp.ok || data.status === 'failed') {
+        const failedIds = managed
+          .filter((w) => !w.verified)
+          .map((w) => w.worker_id || w.role || 'managed-worker');
+        const reason = failedIds.length > 0
+          ? `Managed worker revocation failed for: ${failedIds.join(', ')}. Restart those nodes manually to apply the new key.`
+          : (data.detail || `HTTP ${resp.status}`);
+        throw new Error(reason);
+      }
+
       state.status = data.pair_status || state.status;
       renderStatus();
-      showFeedback(`Generated new cluster secret (${data.cluster_fingerprint || ''}). Re-pair other cluster PCs to sync them.`, 'info');
+
+      const fp = data.cluster_fingerprint || '';
+      if (data.status === 'partial_manual_action_required' || unmanaged.length > 0) {
+        showFeedback(
+          `Rotated managed workers to ${fp} (revoked ${revokedCount} active local session(s)). ` +
+          `External/remote nodes (${unmanaged.join(', ')}) run outside this supervisor and must be rotated or re-paired individually to fully revoke peer access.`,
+          'info'
+        );
+      } else {
+        showFeedback(
+          `Rotated managed worker credentials to ${fp} and revoked ${revokedCount} active session(s).`,
+          'success'
+        );
+      }
     } catch (err) {
-      showFeedback(`Key rotation failed: ${err.message || err}`, 'error');
+      showFeedback(`Key rotation incomplete: ${err.message || err}`, 'error');
     } finally {
       if (dom.rotateBtn) {
+        dom.rotateBtn.disabled = false;
         dom.rotateBtn.innerHTML = '<i data-lucide="key-round" style="width: 14px; height: 14px;"></i><span>Rotate Cluster Key</span>';
         if (window.lucide) lucide.createIcons();
       }
