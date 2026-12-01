@@ -203,6 +203,8 @@ AEROMESH_BACKEND_URL = os.getenv("AEROMESH_BACKEND_URL", os.getenv("AEROMESH_END
 
 AEROMESH_API_KEY = os.getenv("AEROMESH_API_KEY", "")
 GATEWAY_API_KEY = os.getenv("AEROMESH_GATEWAY_API_KEY", "")
+OPERATOR_TOKEN = os.getenv("AEROMESH_OPERATOR_TOKEN", "").strip() or secrets.token_hex(32)
+OPERATOR_TOKEN_HEADER = "x-aeromesh-operator-token"
 
 # Requests larger than this are rejected rather than buffered. The gateway
 # historically read whole bodies into memory with no cap, which is a trivial
@@ -315,65 +317,270 @@ def build_upstream_headers(client_headers) -> list:
     Two rules, both load-bearing:
 
     1. Hop-by-hop headers (RFC 7230 section 6.1) are dropped.
-    2. **Any caller-supplied `Authorization` is dropped.** The gateway owns the
-       upstream credential. Retaining the caller's value produced two
-       Authorization headers and the coordinator reads the first, i.e. the
-       caller's. The gateway's own key is appended last so it always wins.
+    2. **Any caller-supplied `Authorization` (or gateway operator token) is dropped.**
+       The gateway owns the upstream credential. Retaining the caller's value
+       produced two Authorization headers and the coordinator reads the first,
+       i.e. the caller's. The gateway's own key is appended last so it always wins.
 
     Returns a list of pairs, preserving duplicates such as multiple Set-Cookie.
     """
     headers = [
         (name, value)
         for (name, value) in filter_headers(client_headers)
-        if name.lower() != "authorization"
+        if name.lower() not in ("authorization", OPERATOR_TOKEN_HEADER)
     ]
     headers.extend(get_auth_headers().items())
     return headers
 
 
-def unauthorized(message: str) -> HTTPException:
+def unauthorized(message: str, code: str = "invalid_api_key") -> HTTPException:
     return HTTPException(
         status_code=401,
         detail={"error": {"message": message, "type": "authentication_error",
-                          "param": None, "code": "invalid_api_key"}},
+                          "param": None, "code": code}},
     )
 
+
+def forbidden(message: str, code: str = "untrusted_origin") -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={"error": {"message": message, "type": "authorization_error",
+                          "param": None, "code": code}},
+    )
+
+
+def _strip_host_brackets(host: str) -> str:
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1]
+    return h
+
+
+def _parse_host_header(raw_host: str) -> Optional[tuple[str, Optional[int]]]:
+    val = str(raw_host or "").strip()
+    if not val or any(c.isspace() or c in "@/\\?#" for c in val):
+        return None
+    if val.startswith("["):
+        end_idx = val.find("]")
+        if end_idx <= 1:
+            return None
+        host_part = val[1:end_idx].lower()
+        rest = val[end_idx + 1:]
+        if not rest:
+            return host_part, None
+        if not rest.startswith(":"):
+            return None
+        port_s = rest[1:]
+        if not port_s.isdigit():
+            return None
+        port = int(port_s)
+        return (host_part, port) if 1 <= port <= 65535 else None
+    if ":" in val:
+        if val.count(":") > 1:
+            # Bare IPv6 without port
+            return val.lower(), None
+        host_part, port_s = val.rsplit(":", 1)
+        if not host_part or not port_s.isdigit():
+            return None
+        port = int(port_s)
+        return (host_part.lower(), port) if 1 <= port <= 65535 else None
+    return val.lower(), None
+
+
+def _allowed_host_names() -> set[str]:
+    names = {"127.0.0.1", "localhost", "::1", "testclient"}
+    ui_host = _strip_host_brackets(AEROMESH_UI_HOST)
+    if ui_host and ui_host not in ("0.0.0.0", "::"):
+        names.add(ui_host)
+    for origin in _allowed_browser_origins():
+        parsed = urlparse(origin)
+        if parsed.hostname:
+            names.add(parsed.hostname.lower())
+    for extra in os.getenv("AEROMESH_ALLOWED_HOSTS", "").split(","):
+        cleaned = _strip_host_brackets(extra)
+        if cleaned:
+            names.add(cleaned)
+    if ui_host in ("0.0.0.0", "::"):
+        wifi_ip = _strip_host_brackets(get_local_wifi_ip())
+        if wifi_ip:
+            names.add(wifi_ip)
+        ts_ip = _strip_host_brackets(get_tailscale_ip())
+        if ts_ip and ts_ip != "not connected":
+            names.add(ts_ip)
+    return names
+
+
+def _allowed_browser_origins() -> set[str]:
+    origins = {
+        f"http://127.0.0.1:{AEROMESH_UI_PORT}",
+        f"http://localhost:{AEROMESH_UI_PORT}",
+        f"http://[::1]:{AEROMESH_UI_PORT}",
+        "http://testclient",
+        "https://testclient",
+    }
+    if AEROMESH_UI_PORT == 80:
+        origins.update({"http://127.0.0.1", "http://localhost", "http://[::1]"})
+    ui_host = _strip_host_brackets(AEROMESH_UI_HOST)
+    if ui_host and ui_host not in ("0.0.0.0", "::", "127.0.0.1", "localhost", "::1"):
+        host_fmt = f"[{ui_host}]" if ":" in ui_host else ui_host
+        origins.add(f"http://{host_fmt}:{AEROMESH_UI_PORT}")
+    for extra in os.getenv("AEROMESH_ALLOWED_ORIGIN", "").split(","):
+        norm = _normalize_origin(extra)
+        if norm:
+            origins.add(norm)
+    return origins
+
+
+def _normalize_origin(raw_origin: str) -> Optional[str]:
+    val = str(raw_origin or "").strip()
+    if not val or val.lower() == "null" or any(c.isspace() for c in val):
+        return None
+    parsed = urlparse(val)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _is_trusted_host(raw_host: str) -> bool:
+    parsed = _parse_host_header(raw_host)
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    if hostname not in _allowed_host_names():
+        return False
+    if port is not None and hostname != "testclient" and port != AEROMESH_UI_PORT:
+        return False
+    return True
+
+
+def _is_trusted_origin(raw_origin: str) -> bool:
+    norm = _normalize_origin(raw_origin)
+    return norm is not None and norm in _allowed_browser_origins()
+
+
+def _is_trusted_referer(raw_referer: str) -> bool:
+    val = str(raw_referer or "").strip()
+    if not val:
+        return False
+    parsed = urlparse(val)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" in _allowed_browser_origins()
+
+
+def _is_management_or_state_changing(method: str, path: str) -> bool:
+    if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        return True
+    return path.startswith((
+        "/api/node/",
+        "/api/server/",
+        "/api/models/",
+        "/api/cluster/pair/",
+        "/api/cluster/discover",
+        "/api/cluster/hardware",
+        "/api/cluster/models/",
+    ))
+
+
+def _is_openai_api_path(path: str) -> bool:
+    return path.startswith("/v1/") and path != "/v1/models/load"
+
+
+def _check_browser_origin_policy(method: str, path: str, headers) -> None:
+    host_hdr = headers.get("host")
+    if host_hdr is not None and not _is_trusted_host(host_hdr):
+        raise forbidden("Untrusted Host header", code="untrusted_host")
+
+    origin = headers.get("origin")
+    if origin is not None and not _is_trusted_origin(origin):
+        raise forbidden("Untrusted browser Origin", code="untrusted_origin")
+
+    sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
+    is_top_level_doc_nav = (
+        method.upper() == "GET"
+        and path == "/"
+        and (headers.get("sec-fetch-mode") or "").strip().lower() == "navigate"
+        and (headers.get("sec-fetch-dest") or "").strip().lower() == "document"
+        and origin is None
+    )
+    if sec_fetch_site == "cross-site" and not is_top_level_doc_nav:
+        raise forbidden("Cross-site browser request rejected", code="untrusted_origin")
+    if sec_fetch_site == "same-site" and method.upper() in ("POST", "PUT", "PATCH", "DELETE") and origin is None:
+        raise forbidden("Cross-origin same-site state-changing request rejected", code="untrusted_origin")
+
+    if origin is None and (path.startswith("/api/") or path.startswith("/v1/")):
+        referer = headers.get("referer")
+        if referer is not None and not _is_trusted_referer(referer):
+            raise forbidden("Untrusted Referer origin", code="untrusted_origin")
+
+
 async def verify_gateway_access(request: Request):
-    """Authorise a request to a proxied route.
+    """Authorise a request to a proxied or local management route.
 
     Policy:
-      * loopback clients are always allowed;
-      * if AEROMESH_GATEWAY_API_KEY is configured, non-loopback clients must
-        present it;
-      * if it is *not* configured, non-loopback clients are refused outright.
-
-    The previous implementation returned True unconditionally when the key was
-    unset, so the loopback check was dead code and any host on the network had
-    full API access by default.
+      * Host, Origin, Sec-Fetch-Site, and Referer are verified against trusted
+        gateway origins;
+      * non-loopback clients must present AEROMESH_GATEWAY_API_KEY;
+      * state-changing and management routes require the gateway operator token
+        (or a valid headless Bearer credential when no browser context exists).
     """
+    _check_browser_origin_policy(request.method, request.url.path, request.headers)
+
     client_host = request.client.host if request.client else "127.0.0.1"
     is_local = client_host in LOOPBACK_HOSTS
 
-    if is_local:
-        return True
+    if not is_local:
+        if not GATEWAY_API_KEY:
+            logger.warning(
+                "Refused non-loopback request from %s: AEROMESH_GATEWAY_API_KEY is not "
+                "configured. Set it to allow remote access to the gateway.",
+                client_host,
+            )
+            raise unauthorized(
+                "Gateway access from non-loopback clients requires AEROMESH_GATEWAY_API_KEY "
+                "to be configured, or a valid Bearer token."
+            )
 
-    if not GATEWAY_API_KEY:
-        logger.warning(
-            "Refused non-loopback request from %s: AEROMESH_GATEWAY_API_KEY is not "
-            "configured. Set it to allow remote access to the gateway.",
-            client_host,
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            raise unauthorized("Unauthorized gateway access")
+        token = auth[len("Bearer "):].strip()
+        if not hmac.compare_digest(token, GATEWAY_API_KEY):
+            raise unauthorized("Invalid gateway API key")
+
+    if _is_management_or_state_changing(request.method, request.url.path):
+        op_token = (request.headers.get(OPERATOR_TOKEN_HEADER) or "").strip()
+        if op_token:
+            if not hmac.compare_digest(op_token, OPERATOR_TOKEN):
+                raise unauthorized("Invalid operator session token", code="invalid_operator_token")
+            return True
+
+        has_browser_context = any(
+            request.headers.get(h) is not None
+            for h in ("origin", "referer", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
         )
+        if has_browser_context:
+            raise unauthorized(
+                "Browser management and state-changing routes require X-AeroMesh-Operator-Token.",
+                code="missing_operator_token",
+            )
+
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            bearer = auth[len("Bearer "):].strip()
+            if GATEWAY_API_KEY and hmac.compare_digest(bearer, GATEWAY_API_KEY):
+                return True
+            api_key = os.getenv("AEROMESH_API_KEY", "").strip()
+            if api_key and _is_openai_api_path(request.url.path) and hmac.compare_digest(bearer, api_key):
+                return True
+
         raise unauthorized(
-            "Gateway access from non-loopback clients requires AEROMESH_GATEWAY_API_KEY "
-            "to be configured, or a valid Bearer token."
+            "Operator session token or valid API Bearer token required for management routes.",
+            code="missing_operator_token",
         )
 
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
-        raise unauthorized("Unauthorized gateway access")
-    token = auth[len("Bearer "):].strip()
-    if not hmac.compare_digest(token, GATEWAY_API_KEY):
-        raise unauthorized("Invalid gateway API key")
     return True
 
 
@@ -422,6 +629,7 @@ async def lifespan(app: FastAPI):
 
 
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import Headers
 
 app = FastAPI(
     title="AeroMesh Intelligence Engine Gateway",
@@ -438,13 +646,70 @@ for _extra_origin in os.getenv("AEROMESH_ALLOWED_ORIGIN", "").split(","):
     if _extra_origin and _extra_origin not in _ALLOWED_CORS_ORIGINS:
         _ALLOWED_CORS_ORIGINS.append(_extra_origin)
 
+
+class OriginPolicyMiddleware:
+    """Enforces trusted browser Origin / Fetch Metadata inside the CORS layer."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method", "").upper() != "OPTIONS":
+            headers = Headers(scope=scope)
+            try:
+                _check_browser_origin_policy(
+                    scope.get("method", "GET"),
+                    scope.get("path", "/"),
+                    headers,
+                )
+            except HTTPException as exc:
+                resp = JSONResponse(status_code=exc.status_code, content=exc.detail)
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class HostValidationMiddleware:
+    """Rejects DNS-rebinding / untrusted Host headers before routing or CORS."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            hosts = [
+                val.decode("latin-1")
+                for key, val in scope.get("headers", ())
+                if key.lower() == b"host"
+            ]
+            if len(hosts) != 1 or not _is_trusted_host(hosts[0]):
+                resp = JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {
+                            "message": "Untrusted Host header",
+                            "type": "authorization_error",
+                            "param": None,
+                            "code": "untrusted_host",
+                        }
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+# Starlette applies middleware in reverse registration order:
+# HostValidationMiddleware (outermost) -> CORSMiddleware -> OriginPolicyMiddleware -> routes
+app.add_middleware(OriginPolicyMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Authorization", "X-AeroMesh-Operator-Token", "X-Model-Filename"],
 )
+app.add_middleware(HostValidationMiddleware)
 
 
 # ---------------------------------------------------------------------------
@@ -602,11 +867,23 @@ os.makedirs(STATIC_DIR, exist_ok=True)
 
 @app.get("/", response_class=HTMLResponse)
 async def serve_spa():
-    """Serves the single-page dashboard."""
+    """Serves the single-page dashboard with an embedded per-session operator token."""
     index_path = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_path):
         with open(index_path, "r", encoding="utf-8") as f:
-            return f.read()
+            html = f.read()
+        inject = f"<script>window.AEROMESH_OPERATOR_TOKEN = {json.dumps(OPERATOR_TOKEN)};</script>"
+        head_pos = html.find("<head>")
+        if head_pos != -1:
+            html = html[:head_pos + 6] + inject + html[head_pos + 6:]
+        return HTMLResponse(
+            content=html,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": "frame-ancestors 'none'",
+            },
+        )
     logger.error("static/index.html is missing; the dashboard cannot be served")
     return "<h1>AeroMesh UI error: static/index.html not found</h1>"
 

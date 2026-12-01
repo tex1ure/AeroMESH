@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Path as AxumPath, State},
-    http::{header, HeaderValue, StatusCode},
+    extract::{DefaultBodyLimit, Path as AxumPath, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -50,6 +51,7 @@ struct DesktopState {
     install_dir: PathBuf,
     data_dir: PathBuf,
     api_key: String,
+    operator_token: String,
     port: u16,
     runtime: Arc<Mutex<RuntimeProcess>>,
 }
@@ -713,13 +715,14 @@ async fn backend_http_json(
     Ok((status, body_bytes))
 }
 
-async fn serve_index(State(st): State<Arc<DesktopState>>) -> impl IntoResponse {
+async fn serve_index(State(st): State<Arc<DesktopState>>, headers: HeaderMap) -> impl IntoResponse {
     let p = st.install_dir.join("static").join("index.html");
     let mut html = fs::read_to_string(p)
         .unwrap_or_else(|_| "<h1>AeroMesh UI missing static/index.html</h1>".to_string());
+    let origin = resolve_request_ui_origin(&headers, st.port);
     let inject = format!(
-        "<script>window.AEROMESH_API_BASE = 'http://127.0.0.1:{}';</script><base href=\"http://127.0.0.1:{}/\">",
-        st.port, st.port
+        "<script>window.AEROMESH_API_BASE = '{}';window.AEROMESH_OPERATOR_TOKEN = '{}';</script><base href=\"{}/\">",
+        origin, st.operator_token, origin
     );
     if let Some(pos) = html.find("<head>") {
         html.insert_str(pos + 6, &inject);
@@ -728,6 +731,8 @@ async fn serve_index(State(st): State<Arc<DesktopState>>) -> impl IntoResponse {
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate")
+        .header("X-Frame-Options", "DENY")
+        .header("Content-Security-Policy", "frame-ancestors 'none'")
         .body(Body::from(html))
         .unwrap()
 }
@@ -1329,29 +1334,434 @@ fn spawn_desktop_window(data_dir: &Path, url: &str) -> Option<Child> {
     None
 }
 
-fn build_local_cors_layer(port: u16) -> CorsLayer {
-    let mut allowed_origins = vec![
-        format!("http://127.0.0.1:{}", port)
-            .parse::<HeaderValue>()
-            .expect("valid loopback origin"),
-        format!("http://localhost:{}", port)
-            .parse::<HeaderValue>()
-            .expect("valid localhost origin"),
+const OPERATOR_TOKEN_HEADER: &str = "x-aeromesh-operator-token";
+
+fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
+    let v = raw.trim();
+    if v.is_empty()
+        || v.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '?' | '#'))
+    {
+        return None;
+    }
+    if let Some(rest) = v.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        let tail = &rest[end + 1..];
+        if tail.is_empty() {
+            return Some((host.to_ascii_lowercase(), None));
+        }
+        let port_str = tail.strip_prefix(':')?;
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host.to_ascii_lowercase(), Some(port)));
+    }
+    if v.matches(':').count() > 1 {
+        return Some((v.to_ascii_lowercase(), None));
+    }
+    if let Some((host, port_str)) = v.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host.to_ascii_lowercase(), Some(port)));
+    }
+    Some((v.to_ascii_lowercase(), None))
+}
+
+fn normalize_origin(raw: &str, allow_path: bool) -> Option<String> {
+    let v = raw.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("null") || v.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, after_scheme) = if let Some(r) = v.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = v.strip_prefix("https://") {
+        ("https", r)
+    } else if v.len() >= 7 && v[..7].eq_ignore_ascii_case("http://") {
+        ("http", &v[7..])
+    } else if v.len() >= 8 && v[..8].eq_ignore_ascii_case("https://") {
+        ("https", &v[8..])
+    } else {
+        return None;
+    };
+
+    let split_idx = after_scheme
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..split_idx];
+    let suffix = &after_scheme[split_idx..];
+    if !allow_path && (!suffix.is_empty() && suffix != "/") {
+        return None;
+    }
+    parse_host_header(authority)?;
+    Some(format!("{}://{}", scheme, authority.to_ascii_lowercase()))
+}
+
+fn allowed_browser_origins(port: u16) -> Vec<String> {
+    let mut origins = vec![
+        format!("http://127.0.0.1:{}", port),
+        format!("http://localhost:{}", port),
+        format!("http://[::1]:{}", port),
     ];
+    if port == 80 {
+        origins.push("http://127.0.0.1".to_string());
+        origins.push("http://localhost".to_string());
+        origins.push("http://[::1]".to_string());
+    }
     if let Ok(custom) = env::var("AEROMESH_ALLOWED_ORIGIN") {
         for origin in custom.split(',') {
-            let trimmed = origin.trim();
-            if !trimmed.is_empty() {
-                if let Ok(val) = trimmed.parse::<HeaderValue>() {
-                    allowed_origins.push(val);
+            if let Some(norm) = normalize_origin(origin, false) {
+                if !origins.contains(&norm) {
+                    origins.push(norm);
                 }
             }
         }
     }
+    origins
+}
+
+fn is_trusted_host(raw_host: &str, bound_port: u16) -> bool {
+    let Some((hostname, port)) = parse_host_header(raw_host) else {
+        return false;
+    };
+    if let Some(p) = port {
+        if p != bound_port {
+            return false;
+        }
+    }
+    if matches!(hostname.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    for origin in allowed_browser_origins(bound_port) {
+        if let Some((_, rest)) = origin.split_once("://") {
+            if let Some((allowed_host, _)) = parse_host_header(rest) {
+                if allowed_host == hostname {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(extra_hosts) = env::var("AEROMESH_ALLOWED_HOSTS") {
+        for h in extra_hosts.split(',') {
+            let clean = h.trim().trim_start_matches('[').trim_end_matches(']');
+            if !clean.is_empty() && clean.eq_ignore_ascii_case(&hostname) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_request_ui_origin(headers: &HeaderMap, bound_port: u16) -> String {
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if is_trusted_host(host_val, bound_port) {
+            if let Some((h, p)) = parse_host_header(host_val) {
+                let port = p.unwrap_or(bound_port);
+                let host_fmt = if h.contains(':') {
+                    format!("[{}]", h)
+                } else {
+                    h
+                };
+                return format!("http://{}:{}", host_fmt, port);
+            }
+        }
+    }
+    format!("http://127.0.0.1:{}", bound_port)
+}
+
+fn json_error_response(status: StatusCode, code: &str, err_type: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": err_type,
+                "param": Value::Null,
+                "code": code
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn is_state_changing_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+fn is_management_or_state_changing(method: &Method, path: &str) -> bool {
+    is_state_changing_method(method)
+        || path.starts_with("/api/node/")
+        || path.starts_with("/api/models/")
+        || path.starts_with("/api/cluster/pair/")
+        || path == "/api/cluster/discover"
+}
+
+fn is_openai_api_path(path: &str) -> bool {
+    path.starts_with("/v1/") && path != "/v1/models/load"
+}
+
+async fn host_guard_middleware(
+    State(st): State<Arc<DesktopState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut host_iter = req.headers().get_all(header::HOST).iter();
+    let first = host_iter.next();
+    let has_duplicate = host_iter.next().is_some();
+    let host_ok = !has_duplicate
+        && first
+            .and_then(|v| v.to_str().ok())
+            .map(|h| is_trusted_host(h, st.port))
+            .unwrap_or(false);
+    if !host_ok {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            "untrusted_host",
+            "authorization_error",
+            "Untrusted Host header",
+        );
+    }
+    next.run(req).await
+}
+
+async fn operator_guard_middleware(
+    State(st): State<Arc<DesktopState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path().to_string();
+    let headers = req.headers();
+    let allowed_origins = allowed_browser_origins(st.port);
+
+    let origin_hdr = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if let Some(raw_origin) = origin_hdr {
+        let trusted = normalize_origin(raw_origin, false)
+            .map(|o| allowed_origins.contains(&o))
+            .unwrap_or(false);
+        if !trusted {
+            return json_error_response(
+                StatusCode::FORBIDDEN,
+                "untrusted_origin",
+                "authorization_error",
+                "Untrusted browser Origin",
+            );
+        }
+    }
+
+    let sec_fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let sec_fetch_mode = headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let sec_fetch_dest = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_top_level_doc_nav = *req.method() == Method::GET
+        && path == "/"
+        && sec_fetch_mode == "navigate"
+        && sec_fetch_dest == "document"
+        && origin_hdr.is_none();
+
+    if sec_fetch_site == "cross-site" && !is_top_level_doc_nav {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            "untrusted_origin",
+            "authorization_error",
+            "Cross-site browser request rejected",
+        );
+    }
+    if sec_fetch_site == "same-site"
+        && is_state_changing_method(req.method())
+        && origin_hdr.is_none()
+    {
+        return json_error_response(
+            StatusCode::FORBIDDEN,
+            "untrusted_origin",
+            "authorization_error",
+            "Cross-origin same-site state-changing request rejected",
+        );
+    }
+
+    if origin_hdr.is_none() && (path.starts_with("/api/") || path.starts_with("/v1/")) {
+        if let Some(raw_ref) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+            let trusted_ref = normalize_origin(raw_ref, true)
+                .map(|o| allowed_origins.contains(&o))
+                .unwrap_or(false);
+            if !trusted_ref {
+                return json_error_response(
+                    StatusCode::FORBIDDEN,
+                    "untrusted_origin",
+                    "authorization_error",
+                    "Untrusted Referer origin",
+                );
+            }
+        }
+    }
+
+    if is_management_or_state_changing(req.method(), &path) {
+        if let Some(op_val) = headers
+            .get(OPERATOR_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            if !op_val.is_empty()
+                && aeromesh_engine::constant_time_eq_str(op_val, &st.operator_token)
+            {
+                return next.run(req).await;
+            }
+            return json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid_operator_token",
+                "authentication_error",
+                "Invalid operator session token",
+            );
+        }
+
+        let has_browser_context = origin_hdr.is_some()
+            || headers.contains_key(header::REFERER)
+            || headers.contains_key("sec-fetch-site")
+            || headers.contains_key("sec-fetch-mode")
+            || headers.contains_key("sec-fetch-dest");
+        if has_browser_context {
+            return json_error_response(
+                StatusCode::UNAUTHORIZED,
+                "missing_operator_token",
+                "authentication_error",
+                "Browser management and state-changing routes require X-AeroMesh-Operator-Token.",
+            );
+        }
+
+        if let Some(auth_val) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(bearer) = auth_val.strip_prefix("Bearer ").map(str::trim) {
+                if !st.api_key.trim().is_empty()
+                    && is_openai_api_path(&path)
+                    && aeromesh_engine::constant_time_eq_str(bearer, st.api_key.trim())
+                {
+                    return next.run(req).await;
+                }
+            }
+        }
+
+        return json_error_response(
+            StatusCode::UNAUTHORIZED,
+            "missing_operator_token",
+            "authentication_error",
+            "Operator session token or valid API Bearer token required for management routes.",
+        );
+    }
+
+    next.run(req).await
+}
+
+fn build_local_cors_layer(port: u16) -> CorsLayer {
+    let mut allowed_origins = Vec::new();
+    for origin in allowed_browser_origins(port) {
+        if let Ok(val) = origin.parse::<HeaderValue>() {
+            allowed_origins.push(val);
+        }
+    }
     CorsLayer::new()
         .allow_origin(allowed_origins)
-        .allow_methods(Any)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers(Any)
+}
+
+fn build_desktop_router(state: Arc<DesktopState>) -> Router {
+    let cors = build_local_cors_layer(state.port);
+
+    let hub_state = model_hub::ModelHubState::default();
+    let model_hub_router = Router::new()
+        .route("/api/models/library", get(model_hub::get_models_library))
+        .route("/api/models/paths", post(model_hub::post_model_paths))
+        .route("/api/models/import-path", post(model_hub::post_import_model_path))
+        .route("/api/models/browse", post(model_hub::post_browse_path))
+        .route(
+            "/api/models/upload",
+            post(model_hub::post_upload_model).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/models/delete", post(model_hub::post_delete_model))
+        .route("/api/models/hf/search", get(model_hub::get_hf_search))
+        .route("/api/models/hf/files", get(model_hub::get_hf_files))
+        .route("/api/models/download", post(model_hub::post_start_download))
+        .route("/api/models/downloads", get(model_hub::get_downloads))
+        .route("/api/models/download/cancel", post(model_hub::post_cancel_download))
+        .with_state(hub_state);
+
+    let pair_state = pairing::PairingState::default();
+    let pairing_router = Router::new()
+        .route("/api/cluster/pair/status", get(pairing::get_pair_status))
+        .route("/api/cluster/pair/start", post(pairing::post_pair_start))
+        .route("/api/cluster/pair/stop", post(pairing::post_pair_stop))
+        .route("/api/cluster/pair/join", post(pairing::post_pair_join))
+        .route("/api/cluster/pair/discover", get(pairing::get_pair_discover))
+        .route("/api/cluster/pair/rotate", post(pairing::post_pair_rotate_secret))
+        .route("/api/cluster/pair/remove", post(pairing::post_pair_remove))
+        .with_state(pair_state);
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/static/*path", get(serve_static))
+        .route("/health", get(|| async { Json(json!({"gateway": "ok"})) }))
+        .route("/v1/models", get(get_models))
+        .route("/api/cluster/status", get(get_cluster_status))
+        .route("/api/cluster/discover", get(get_cluster_discover))
+        .route("/api/node/state", get(get_node_state))
+        .route("/api/node/start", post(post_node_start))
+        .route("/api/node/stop", post(post_node_stop))
+        .route("/api/chat/abort", post(post_chat_abort))
+        .route("/api/model/switch", post(post_model_switch))
+        .route("/v1/models/load", post(post_model_switch))
+        .route("/api/chat/stream", post(post_chat_stream))
+        .route("/v1/chat/completions", post(post_chat_stream))
+        .route("/api/chat", post(post_chat_stream))
+        .route("/api/image/stream", post(post_image_stream))
+        .route("/v1/images/generations", post(post_image_stream))
+        .with_state(state.clone())
+        .merge(model_hub_router)
+        .merge(pairing_router)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            operator_guard_middleware,
+        ))
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state,
+            host_guard_middleware,
+        ))
 }
 
 #[tokio::main]
@@ -1376,6 +1786,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let (api_key, _) = ensure_env_secrets();
+    let operator_token = generate_csprng_hex(32);
 
     println!("========================================================================");
     println!("   AEROMESH UNIFIED DESKTOP STUDIO (COORDINATOR + WORKER + UI)          ");
@@ -1414,63 +1825,12 @@ async fn main() -> anyhow::Result<()> {
         install_dir: install_dir.clone(),
         data_dir: data_dir.clone(),
         api_key: api_key.clone(),
+        operator_token,
         port: bound_port,
         runtime: runtime.clone(),
     });
 
-    let cors = build_local_cors_layer(bound_port);
-
-    let hub_state = model_hub::ModelHubState::default();
-    let model_hub_router = Router::new()
-        .route("/api/models/library", get(model_hub::get_models_library))
-        .route("/api/models/paths", post(model_hub::post_model_paths))
-        .route("/api/models/import-path", post(model_hub::post_import_model_path))
-        .route("/api/models/browse", post(model_hub::post_browse_path))
-        .route(
-            "/api/models/upload",
-            post(model_hub::post_upload_model).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/api/models/delete", post(model_hub::post_delete_model))
-        .route("/api/models/hf/search", get(model_hub::get_hf_search))
-        .route("/api/models/hf/files", get(model_hub::get_hf_files))
-        .route("/api/models/download", post(model_hub::post_start_download))
-        .route("/api/models/downloads", get(model_hub::get_downloads))
-        .route("/api/models/download/cancel", post(model_hub::post_cancel_download))
-        .with_state(hub_state);
-
-    let pair_state = pairing::PairingState::default();
-    let pairing_router = Router::new()
-        .route("/api/cluster/pair/status", get(pairing::get_pair_status))
-        .route("/api/cluster/pair/start", post(pairing::post_pair_start))
-        .route("/api/cluster/pair/stop", post(pairing::post_pair_stop))
-        .route("/api/cluster/pair/join", post(pairing::post_pair_join))
-        .route("/api/cluster/pair/discover", get(pairing::get_pair_discover))
-        .route("/api/cluster/pair/rotate", post(pairing::post_pair_rotate_secret))
-        .route("/api/cluster/pair/remove", post(pairing::post_pair_remove))
-        .with_state(pair_state);
-
-    let app = Router::new()
-        .route("/", get(serve_index))
-        .route("/static/*path", get(serve_static))
-        .route("/health", get(|| async { Json(json!({"gateway": "ok"})) }))
-        .route("/v1/models", get(get_models))
-        .route("/api/cluster/status", get(get_cluster_status))
-        .route("/api/cluster/discover", get(get_cluster_discover))
-        .route("/api/node/state", get(get_node_state))
-        .route("/api/node/start", post(post_node_start))
-        .route("/api/node/stop", post(post_node_stop))
-        .route("/api/chat/abort", post(post_chat_abort))
-        .route("/api/model/switch", post(post_model_switch))
-        .route("/v1/models/load", post(post_model_switch))
-        .route("/api/chat/stream", post(post_chat_stream))
-        .route("/v1/chat/completions", post(post_chat_stream))
-        .route("/api/chat", post(post_chat_stream))
-        .route("/api/image/stream", post(post_image_stream))
-        .route("/v1/images/generations", post(post_image_stream))
-        .with_state(state)
-        .merge(model_hub_router)
-        .merge(pairing_router)
-        .layer(cors);
+    let app = build_desktop_router(state);
 
     let target_url = format!("http://127.0.0.1:{}", bound_port);
     if let Some(listener) = bound_listener {
@@ -1505,4 +1865,210 @@ async fn main() -> anyhow::Result<()> {
         stop_child_runtime(&mut rt);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    fn make_test_state(temp_root: &Path) -> Arc<DesktopState> {
+        let static_dir = temp_root.join("static");
+        fs::create_dir_all(&static_dir).unwrap();
+        fs::write(
+            static_dir.join("index.html"),
+            "<!doctype html><html><head></head><body>AeroMesh Test UI</body></html>",
+        )
+        .unwrap();
+        let runtime = Arc::new(Mutex::new(RuntimeProcess {
+            role: "idle".to_string(),
+            model: "test.gguf".to_string(),
+            peers: String::new(),
+            child: None,
+            job: None,
+            logs: Arc::new(Mutex::new(Vec::new())),
+        }));
+        Arc::new(DesktopState {
+            install_dir: temp_root.to_path_buf(),
+            data_dir: temp_root.to_path_buf(),
+            api_key: "sk-desktop-test-api-key".to_string(),
+            operator_token: "op-desktop-test-token-9876".to_string(),
+            port: 7860,
+            runtime,
+        })
+    }
+
+    fn extract_operator_token(html: &str) -> String {
+        let marker = "window.AEROMESH_OPERATOR_TOKEN = '";
+        let start = html.find(marker).expect("operator token script missing") + marker.len();
+        let end = html[start..].find('\'').expect("closing quote missing") + start;
+        html[start..end].to_string()
+    }
+
+    #[tokio::test]
+    async fn test_desktop_root_bootstraps_operator_token_and_framing_headers() {
+        let tmp = std::env::temp_dir().join(format!("aeromesh_desktop_root_{}", std::process::id()));
+        let state = make_test_state(&tmp);
+        let app = build_desktop_router(state);
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:7860")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert!(resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("frame-ancestors 'none'"));
+        assert!(resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("no-store"));
+
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("window.AEROMESH_API_BASE = 'http://127.0.0.1:7860';"));
+        assert_eq!(extract_operator_token(&html), "op-desktop-test-token-9876");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_desktop_rejects_untrusted_origins_hosts_and_tokenless_mutations() {
+        let tmp =
+            std::env::temp_dir().join(format!("aeromesh_desktop_csrf_{}", std::process::id()));
+        let state = make_test_state(&tmp);
+        let token = state.operator_token.clone();
+
+        let cross_origin_cases = [
+            ("Origin", "https://evil.com"),
+            ("Origin", "http://127.0.0.1:9999"),
+            ("Origin", "null"),
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Referer", "https://evil.com/csrf.html"),
+        ];
+        for (hdr_name, hdr_val) in cross_origin_cases {
+            for path in [
+                "/api/node/stop",
+                "/api/node/start",
+                "/api/cluster/pair/start",
+                "/api/model/switch",
+                "/v1/chat/completions",
+            ] {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::HOST, "127.0.0.1:7860")
+                    .header(hdr_name, hdr_val)
+                    .header("x-aeromesh-operator-token", token.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = build_desktop_router(state.clone()).oneshot(req).await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::FORBIDDEN,
+                    "Expected 403 for {}: {} on {}",
+                    hdr_name,
+                    hdr_val,
+                    path
+                );
+            }
+        }
+
+        // Untrusted Host (DNS rebinding) rejected even with valid token.
+        let rebind_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/node/stop")
+            .header(header::HOST, "evil.com:7860")
+            .header("x-aeromesh-operator-token", token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let rebind_resp = build_desktop_router(state.clone())
+            .oneshot(rebind_req)
+            .await
+            .unwrap();
+        assert_eq!(rebind_resp.status(), StatusCode::FORBIDDEN);
+
+        // Tokenless body-free POST /api/node/stop on loopback rejected with 401.
+        let unauth_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/node/stop")
+            .header(header::HOST, "127.0.0.1:7860")
+            .body(Body::empty())
+            .unwrap();
+        let unauth_resp = build_desktop_router(state.clone())
+            .oneshot(unauth_req)
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_desktop_allows_bootstrapped_operator_ui_on_trusted_origin() {
+        let tmp =
+            std::env::temp_dir().join(format!("aeromesh_desktop_ok_{}", std::process::id()));
+        let state = make_test_state(&tmp);
+
+        let root_req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:7860")
+            .body(Body::empty())
+            .unwrap();
+        let root_resp = build_desktop_router(state.clone())
+            .oneshot(root_req)
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(root_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let token = extract_operator_token(&String::from_utf8(body.to_vec()).unwrap());
+
+        let stop_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/node/stop")
+            .header(header::HOST, "127.0.0.1:7860")
+            .header(header::ORIGIN, "http://127.0.0.1:7860")
+            .header("x-aeromesh-operator-token", token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let stop_resp = build_desktop_router(state.clone())
+            .oneshot(stop_req)
+            .await
+            .unwrap();
+        assert_eq!(stop_resp.status(), StatusCode::OK);
+
+        let state_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/node/state")
+            .header(header::HOST, "127.0.0.1:7860")
+            .header(header::ORIGIN, "http://127.0.0.1:7860")
+            .header("x-aeromesh-operator-token", token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let state_resp = build_desktop_router(state.clone())
+            .oneshot(state_req)
+            .await
+            .unwrap();
+        assert_eq!(state_resp.status(), StatusCode::OK);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

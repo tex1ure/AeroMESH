@@ -7,6 +7,7 @@ do not depend on a coordinator actually listening on 127.0.0.1:8080.
 import asyncio
 import json
 import os
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,17 +15,35 @@ from fastapi.testclient import TestClient
 import app as gateway_app
 
 
+def _extract_operator_token(html: str) -> str:
+    match = re.search(
+        r"window\.AEROMESH_OPERATOR_TOKEN\s*=\s*(['\"])([^'\"]+)\1",
+        html,
+    )
+    assert match is not None, "SPA HTML did not bootstrap window.AEROMESH_OPERATOR_TOKEN"
+    return match.group(2)
+
+
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def client():
-    """A test client for the gateway.
+    """An authenticated operator-UI test client for the gateway.
 
-    `base_url` uses the host `testclient`, which `verify_gateway_access` treats
-    as loopback -- exactly like a real browser on 127.0.0.1.
+    Bootstraps `X-AeroMesh-Operator-Token` from `GET /` just like `static/index.html`.
     """
-    return TestClient(gateway_app.app, base_url="http://testclient")
+    tc = TestClient(gateway_app.app, base_url="http://testclient")
+    root_resp = tc.get("/")
+    assert root_resp.status_code == 200
+    tc.headers["X-AeroMesh-Operator-Token"] = _extract_operator_token(root_resp.text)
+    return tc
+
+
+@pytest.fixture
+def anon_client():
+    """A loopback test client on 127.0.0.1:7860 without an operator token."""
+    return TestClient(gateway_app.app, base_url="http://127.0.0.1:7860")
 
 
 @pytest.fixture
@@ -443,3 +462,153 @@ def test_no_unsanitized_markdown_sink():
 
     assert "DOMPurify" in js, "app.js must sanitize rendered markdown"
     assert "innerHTML = marked.parse(" not in js, "unsanitized marked.parse into innerHTML"
+
+
+# ---------------------------------------------------------------------------
+# Security Lead #1: Local origin, host, & operator-token enforcement
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "bad_headers",
+    [
+        {"Origin": "https://evil.com"},
+        {"Origin": "http://127.0.0.1:9999"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Referer": "https://evil.com/attack.html"},
+        {"Host": "evil.com:7860"},
+        {"Host": "127.0.0.1:9999"},
+    ],
+)
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("POST", "/api/node/stop"),
+        ("POST", "/api/node/start"),
+        ("POST", "/api/server/config"),
+        ("POST", "/api/server/api-key/rotate"),
+        ("POST", "/api/cluster/pair/start"),
+        ("POST", "/api/model/switch"),
+        ("POST", "/api/models/delete"),
+        ("GET", "/api/server/config"),
+    ],
+)
+def test_untrusted_origin_and_host_rejected_even_with_operator_token(
+    anon_client, bad_headers, method, path
+):
+    """Cross-origin / DNS-rebinding requests fail 403 before handlers execute."""
+    headers = {"X-AeroMesh-Operator-Token": gateway_app.OPERATOR_TOKEN}
+    headers.update(bad_headers)
+    response = anon_client.request(method, path, headers=headers)
+    assert response.status_code == 403
+    body = response.json()
+    code = body.get("detail", body)["error"]["code"]
+    assert code in ("untrusted_origin", "untrusted_host")
+
+
+def test_tokenless_loopback_management_and_state_changing_routes_rejected(anon_client):
+    """Loopback requests without X-AeroMesh-Operator-Token cannot invoke mutations/management."""
+    for method, path in [
+        ("POST", "/api/node/stop"),
+        ("POST", "/api/model/switch"),
+        ("GET", "/api/server/config"),
+        ("GET", "/api/cluster/pair/status"),
+    ]:
+        response = anon_client.request(
+            method,
+            path,
+            headers={"Origin": "http://127.0.0.1:7860"},
+        )
+        assert response.status_code == 401, f"Expected 401 for {method} {path}"
+        assert response.json()["detail"]["error"]["code"] == "missing_operator_token"
+
+
+def test_operator_ui_bootstrap_and_authorized_flow(anon_client, monkeypatch):
+    """SPA served on GET / bootstraps operator token, sets framing headers, and authorizes UI actions."""
+    mock = MockBackendClient(
+        get_response=MockResponse(200, {"data": []}),
+        post_response=MockResponse(200, {"status": "switched"}),
+    )
+    monkeypatch.setattr(gateway_app, "get_backend_client", lambda: mock)
+    monkeypatch.setattr(gateway_app.node_manager, "stop", lambda: None)
+
+    root = anon_client.get(
+        "/",
+        headers={
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        },
+    )
+    assert root.status_code == 200
+    assert root.headers.get("x-frame-options") == "DENY"
+    assert "frame-ancestors 'none'" in root.headers.get("content-security-policy", "")
+    assert "no-store" in root.headers.get("cache-control", "")
+
+    op_token = _extract_operator_token(root.text)
+    ui_headers = {
+        "Origin": "http://127.0.0.1:7860",
+        "X-AeroMesh-Operator-Token": op_token,
+    }
+
+    assert anon_client.get("/api/node/state", headers=ui_headers).status_code == 200
+    assert anon_client.get("/api/server/config", headers=ui_headers).status_code == 200
+    stop_resp = anon_client.post("/api/node/stop", headers=ui_headers)
+    assert stop_resp.status_code == 200
+    assert stop_resp.json()["status"] == "stopped"
+
+    switch_resp = anon_client.post(
+        "/api/model/switch",
+        headers=ui_headers,
+        json={"model": "test.gguf"},
+    )
+    assert switch_resp.status_code == 200
+
+
+def test_headless_openai_api_client_preserved_while_browser_csrf_blocked(anon_client, monkeypatch):
+    """Headless SDK callers using AEROMESH_API_KEY on /v1/* still work; browser evil origin gets 403."""
+    mock = MockBackendClient(
+        get_response=MockResponse(200, {"id": "cmpl-test"}),
+        post_response=MockResponse(200, {"id": "cmpl-test"}),
+    )
+    monkeypatch.setattr(gateway_app, "get_backend_client", lambda: mock)
+    monkeypatch.setenv("AEROMESH_API_KEY", "sk-headless-test-secret")
+    monkeypatch.setattr(gateway_app, "AEROMESH_API_KEY", "sk-headless-test-secret")
+
+    # Headless client (no Origin / Sec-Fetch-*) works on OpenAI /v1/*.
+    ok = anon_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": "Bearer sk-headless-test-secret"},
+        json={"model": "default", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert ok.status_code == 200
+
+    # Browser cross-origin request on /v1/* with Bearer key is still blocked with 403.
+    blocked_origin = anon_client.post(
+        "/v1/chat/completions",
+        headers={
+            "Origin": "https://evil.com",
+            "Authorization": "Bearer sk-headless-test-secret",
+        },
+        json={"model": "default", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert blocked_origin.status_code == 403
+
+    # OpenAI API key does NOT grant access to local node management routes.
+    blocked_mgmt = anon_client.post(
+        "/api/node/stop",
+        headers={"Authorization": "Bearer sk-headless-test-secret"},
+    )
+    assert blocked_mgmt.status_code == 401
+
+
+def test_operator_token_header_is_stripped_before_upstream_proxy(monkeypatch):
+    """X-AeroMesh-Operator-Token must never leak to upstream coordinator/worker requests."""
+    monkeypatch.setenv("AEROMESH_API_KEY", "real-key")
+    headers = gateway_app.build_upstream_headers({
+        "X-AeroMesh-Operator-Token": "top-secret-operator-token",
+        "Authorization": "Bearer attacker",
+        "Content-Type": "application/json",
+    })
+    lowered_keys = [k.lower() for k, _ in headers]
+    assert "x-aeromesh-operator-token" not in lowered_keys
+    assert [v for k, v in headers if k.lower() == "authorization"] == ["Bearer real-key"]

@@ -992,6 +992,9 @@
 
     xhr.open('POST', getApiUrl(`/api/models/upload?filename=${encodeURIComponent(file.name)}`));
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    if (window.AEROMESH_OPERATOR_TOKEN) {
+      xhr.setRequestHeader('X-AeroMesh-Operator-Token', window.AEROMESH_OPERATOR_TOKEN);
+    }
 
     xhr.upload.onprogress = (ev) => {
       if (!ev.lengthComputable) return;

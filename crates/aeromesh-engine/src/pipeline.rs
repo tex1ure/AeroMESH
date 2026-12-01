@@ -1,18 +1,16 @@
 use anyhow::{bail, ensure, Context, Result};
-use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{error, info, warn};
 
 use aeromesh_core::{
-    ActivationDtype, ActivationFrame, HandshakeRequest, HandshakeResponse, PipelineTransport,
-    PipelineTransportFactory, ShmPipelineTransport, TokenResponseFrame, FLAG_CLEAR_KV,
-    FLAG_IS_PROMPT,
+    constant_time_eq, ActivationDtype, ActivationFrame, HandshakeRequest, HandshakeResponse,
+    PipelineTransport, PipelineTransportFactory, SecureTcpChannel, ShmPipelineTransport,
+    TokenResponseFrame, FLAG_CLEAR_KV, FLAG_IS_PROMPT,
 };
 
 use crate::slice_loader::{
@@ -206,19 +204,15 @@ impl PipelineWorkerService {
         }
 
         loop {
-            let (mut socket, peer_addr) = listener.accept().await?;
+            let (socket, peer_addr) = listener.accept().await?;
             aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&socket);
             let instance_clone = self.instance.clone();
             let slice_clone = self.slice_config.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = handle_coordinator_connection(
-                    &mut socket,
-                    peer_addr,
-                    instance_clone,
-                    slice_clone,
-                )
-                .await
+                if let Err(e) =
+                    handle_coordinator_connection(socket, peer_addr, instance_clone, slice_clone)
+                        .await
                 {
                     error!(peer = %peer_addr, error = %e, "Pipeline worker connection closed with error");
                 }
@@ -315,94 +309,99 @@ fn hot_swap_worker_model(
     )
 }
 
+async fn reject_and_close(channel: &mut SecureTcpChannel, msg: impl Into<String>) {
+    let resp = HandshakeResponse::reject(msg);
+    let _ = channel.write_handshake_response(&resp).await;
+    channel.shutdown().await;
+}
+
+async fn recv_verified_handshake_request(
+    channel: &mut SecureTcpChannel,
+) -> Result<HandshakeRequest> {
+    let req = tokio::time::timeout(SOCKET_TIMEOUT, channel.read_handshake_request())
+        .await
+        .map_err(|_| anyhow::anyhow!("Handshake request timeout"))??;
+    if !constant_time_eq(&req.auth_token, &channel.req_binding_token()) {
+        bail!("Authentication failed: channel-bound handshake token mismatch");
+    }
+    Ok(req)
+}
+
+async fn establish_peer_stage_on_channel(
+    mut channel: SecureTcpChannel,
+    mut req: HandshakeRequest,
+) -> Result<(SecureTcpChannel, HandshakeResponse)> {
+    // Bind HandshakeRequest.auth_token to this hop's fresh AMSH transcript rather than forwarding any static or upstream token.
+    req.auth_token = channel.req_binding_token();
+    channel.write_handshake_request(&req).await?;
+    let resp = tokio::time::timeout(SOCKET_TIMEOUT, channel.read_handshake_response())
+        .await
+        .map_err(|_| anyhow::anyhow!("Handshake response timeout"))??;
+    if !resp.accepted {
+        bail!("Peer rejected handshake: {}", resp.error_message);
+    }
+    if !constant_time_eq(&resp.auth_token, &channel.resp_binding_token()) {
+        bail!("Peer handshake response failed channel-bound mutual authentication check");
+    }
+    Ok((channel, resp))
+}
+
+async fn establish_peer_stage(
+    target: &str,
+    role: &str,
+    req: HandshakeRequest,
+) -> Result<(SecureTcpChannel, HandshakeResponse)> {
+    let stream = tokio::time::timeout(SOCKET_TIMEOUT, TcpStream::connect(target))
+        .await
+        .map_err(|_| anyhow::anyhow!("TCP connect timed out"))??;
+    aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&stream);
+    let channel = tokio::time::timeout(SOCKET_TIMEOUT, SecureTcpChannel::connect(stream, role))
+        .await
+        .map_err(|_| anyhow::anyhow!("AMSH mutual authentication timed out"))??;
+    establish_peer_stage_on_channel(channel, req).await
+}
+
 async fn handle_coordinator_connection(
-    socket: &mut TcpStream,
+    socket: TcpStream,
     peer_addr: SocketAddr,
     instance: Arc<Mutex<LlamaPipelineInstance>>,
     slice_config: LayerSliceConfig,
 ) -> Result<()> {
-    // Step 1: Peek magic header to detect whether peer is sending Handshake (AHSK) or direct Activation (AERO)
-    let mut peek_buf = [0u8; 4];
-    let peek_fut = socket.peek(&mut peek_buf);
-    let _ = tokio::time::timeout(SOCKET_TIMEOUT, peek_fut)
-        .await
-        .context("Connection peek timeout")??;
+    // Step 1: Establish nonce-bound mutually authenticated encrypted channel (rejects unencrypted / legacy static-token AHSK peers).
+    let mut channel = match tokio::time::timeout(SOCKET_TIMEOUT, SecureTcpChannel::accept(socket)).await {
+        Ok(Ok(ch)) => ch,
+        Ok(Err(e)) => {
+            warn!(peer = %peer_addr, error = %e, "🚨 Rejected pipeline peer during AMSH mutual authentication");
+            return Ok(());
+        }
+        Err(_) => {
+            warn!(peer = %peer_addr, "AMSH mutual authentication timed out");
+            return Ok(());
+        }
+    };
 
     let mut current_slice = slice_config.clone();
-    let mut downstream_socket: Option<TcpStream> = None;
+    let mut downstream_channel: Option<SecureTcpChannel> = None;
     let mut downstream_peer_str = String::new();
     let mut current_stage_index: u8 = 1;
     let mut current_total_stages: u8 = 2;
 
-    if peek_buf != aeromesh_core::HANDSHAKE_REQ_MAGIC {
-        warn!(
-            peer = %peer_addr,
-            magic = ?peek_buf,
-            "🚨 Rejected unauthenticated connection: peer must initiate AHSK handshake before sending activation frames."
-        );
-        let resp = HandshakeResponse::reject("Authentication required: AHSK handshake missing");
-        let _ = socket.write_all(&resp.encode()).await;
-        let _ = socket.flush().await;
-        let _ = socket.shutdown().await;
-        return Ok(());
-    }
-
-    if peek_buf == aeromesh_core::HANDSHAKE_REQ_MAGIC {
-        let handshake_fut = HandshakeRequest::decode_async(socket);
-        let req = match tokio::time::timeout(SOCKET_TIMEOUT, handshake_fut).await {
-            Ok(Ok(req)) => req,
-            Ok(Err(e)) => {
-                warn!(peer = %peer_addr, error = %e, "🚨 Handshake decoding failed or legacy protocol version detected");
-                let _ = socket.shutdown().await;
-                return Ok(());
-            }
-            Err(_) => {
-                warn!(peer = %peer_addr, "Handshake timeout");
-                let _ = socket.shutdown().await;
+    {
+        let req = match recv_verified_handshake_request(&mut channel).await {
+            Ok(req) => req,
+            Err(e) => {
+                warn!(peer = %peer_addr, error = %e, "🚨 Rejected encrypted HandshakeRequest");
+                reject_and_close(&mut channel, e.to_string()).await;
                 return Ok(());
             }
         };
-
-        // Authenticate worker secret (fail closed if secret is unset/empty)
-        let expected_secret = std::env::var("AEROMESH_WORKER_SECRET").unwrap_or_default();
-        if expected_secret.trim().is_empty() {
-            warn!(
-                peer = %peer_addr,
-                "🚨 Handshake rejected: AEROMESH_WORKER_SECRET is not configured on this worker."
-            );
-            let resp = HandshakeResponse::reject(
-                "Worker misconfigured: AEROMESH_WORKER_SECRET must be set",
-            );
-            let _ = socket.write_all(&resp.encode()).await;
-            let _ = socket.flush().await;
-            let _ = socket.shutdown().await;
-            return Ok(());
-        }
-        let expected_token: [u8; 32] = Sha256::digest(expected_secret.trim().as_bytes()).into();
-
-        // Constant-time comparison
-        let mut diff = 0u8;
-        for (a, b) in req.auth_token.iter().zip(expected_token.iter()) {
-            diff |= a ^ b;
-        }
-
-        if diff != 0 {
-            warn!(
-                peer = %peer_addr,
-                "🚨 Handshake rejected: invalid AEROMESH_WORKER_SECRET token from peer. Closing connection."
-            );
-            let resp = HandshakeResponse::reject("Authentication failed: invalid worker secret");
-            let _ = socket.write_all(&resp.encode()).await;
-            let _ = socket.flush().await;
-            let _ = socket.shutdown().await;
-            return Ok(());
-        }
 
         current_stage_index = req.stage_index;
         current_total_stages = req.total_stages;
 
         info!(
             peer = %peer_addr,
+            remote_id = %channel.remote_peer_id(),
             stage = req.stage_index,
             total_stages = req.total_stages,
             downstream = %req.downstream_peer,
@@ -410,7 +409,7 @@ async fn handle_coordinator_connection(
             hidden_dim = req.hidden_dim,
             total_layers = req.total_layers,
             layers = %format!("{}..={}", req.worker_layer_start, req.worker_layer_end),
-            "✅ Received authenticated HandshakeRequest"
+            "✅ Received encrypted mutually-authenticated HandshakeRequest"
         );
 
         let mut inst = instance.lock().await;
@@ -433,20 +432,14 @@ async fn handle_coordinator_connection(
                 }
                 Err(e) => {
                     warn!(peer = %peer_addr, error = %e, "🚨 Worker failed to hot-swap model");
-                    let resp = HandshakeResponse::reject(format!(
-                        "Worker failed to hot-swap model: {}",
-                        e
-                    ));
-                    let _ = socket.write_all(&resp.encode()).await;
-                    let _ = socket.flush().await;
-                    let _ = socket.shutdown().await;
+                    reject_and_close(&mut channel, format!("Worker failed to hot-swap model: {}", e)).await;
                     return Ok(());
                 }
             }
         }
         drop(inst);
 
-        // Connect downstream if downstream_peer is specified
+        // Connect downstream over a fresh per-hop mutually-authenticated encrypted channel.
         if !req.downstream_peer.is_empty() {
             let peer_parts: Vec<&str> = req
                 .downstream_peer
@@ -461,33 +454,8 @@ async fn handle_coordinator_connection(
                     current_stage = req.stage_index,
                     next_peer = next_peer_addr,
                     remaining = %remaining_peers,
-                    "🔗 Intermediate Stage Worker: Connecting downstream to next pipeline peer..."
+                    "🔗 Intermediate Stage Worker: Connecting downstream via AMSH..."
                 );
-
-                let mut ds_stream = match tokio::time::timeout(
-                    SOCKET_TIMEOUT,
-                    TcpStream::connect(next_peer_addr),
-                )
-                .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        warn!(next_peer = next_peer_addr, error = %e, "Failed to connect to downstream pipeline peer");
-                        let resp =
-                            HandshakeResponse::reject(format!("Downstream connect failed: {}", e));
-                        let _ = socket.write_all(&resp.encode()).await;
-                        let _ = socket.flush().await;
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        warn!(next_peer = next_peer_addr, "Downstream connect timed out");
-                        let resp = HandshakeResponse::reject("Downstream connect timed out");
-                        let _ = socket.write_all(&resp.encode()).await;
-                        let _ = socket.flush().await;
-                        return Ok(());
-                    }
-                };
-                aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&ds_stream);
 
                 let next_stage = req.stage_index + 1;
                 let next_worker_start =
@@ -507,7 +475,7 @@ async fn handle_coordinator_connection(
 
                 let downstream_req = HandshakeRequest {
                     version: aeromesh_core::PROTOCOL_VERSION,
-                    auth_token: req.auth_token,
+                    auth_token: [0u8; 32],
                     stage_index: next_stage,
                     total_stages: req.total_stages,
                     downstream_peer: remaining_peers,
@@ -519,60 +487,35 @@ async fn handle_coordinator_connection(
                     checksum_prefix: req.checksum_prefix.clone(),
                 };
 
-                let req_bytes = downstream_req.encode();
-                if let Err(e) = ds_stream.write_all(&req_bytes).await {
-                    warn!(error = %e, "Failed to send HandshakeRequest downstream");
-                    let resp = HandshakeResponse::reject("Failed to forward handshake downstream");
-                    let _ = socket.write_all(&resp.encode()).await;
-                    let _ = socket.flush().await;
-                    return Ok(());
-                }
-                let _ = ds_stream.flush().await;
-
-                let resp_fut = HandshakeResponse::decode_async(&mut ds_stream);
-                match tokio::time::timeout(SOCKET_TIMEOUT, resp_fut).await {
-                    Ok(Ok(resp)) if resp.accepted => {
+                match establish_peer_stage(next_peer_addr, "worker-relay", downstream_req).await {
+                    Ok((ds_ch, _)) => {
                         info!(
                             next_peer = next_peer_addr,
-                            "✅ Downstream peer accepted handshake"
+                            remote_id = %ds_ch.remote_peer_id(),
+                            "✅ Downstream peer completed encrypted mutual handshake"
                         );
-                        downstream_socket = Some(ds_stream);
+                        downstream_channel = Some(ds_ch);
                         downstream_peer_str = next_peer_addr.to_string();
                     }
-                    Ok(Ok(resp)) => {
-                        warn!(next_peer = next_peer_addr, error = %resp.error_message, "Downstream peer rejected handshake");
-                        let r = HandshakeResponse::reject(format!(
-                            "Downstream peer rejected handshake: {}",
-                            resp.error_message
-                        ));
-                        let _ = socket.write_all(&r.encode()).await;
-                        let _ = socket.flush().await;
-                        return Ok(());
-                    }
-                    Ok(Err(e)) => {
-                        warn!(next_peer = next_peer_addr, error = %e, "Downstream handshake error");
-                        let r =
-                            HandshakeResponse::reject(format!("Downstream handshake error: {}", e));
-                        let _ = socket.write_all(&r.encode()).await;
-                        let _ = socket.flush().await;
-                        return Ok(());
-                    }
-                    Err(_) => {
-                        warn!(next_peer = next_peer_addr, "Downstream handshake timed out");
-                        let r = HandshakeResponse::reject("Downstream handshake timed out");
-                        let _ = socket.write_all(&r.encode()).await;
-                        let _ = socket.flush().await;
+                    Err(e) => {
+                        warn!(next_peer = next_peer_addr, error = %e, "Downstream secure handshake failed");
+                        reject_and_close(
+                            &mut channel,
+                            format!("Downstream handshake failed: {}", e),
+                        )
+                        .await;
                         return Ok(());
                     }
                 }
             }
         }
 
-        let resp =
-            HandshakeResponse::ok_with_layers(expected_token, current_slice.layer_count() as u32);
-        socket.write_all(&resp.encode()).await?;
-        socket.flush().await?;
-        info!(peer = %peer_addr, "✅ Handshake accepted. Ready for activation stream.");
+        let resp = HandshakeResponse::ok_with_layers(
+            channel.resp_binding_token(),
+            current_slice.layer_count() as u32,
+        );
+        channel.write_handshake_response(&resp).await?;
+        info!(peer = %peer_addr, "✅ Handshake accepted. Ready for encrypted activation stream.");
     }
 
     // Step 2: Process incoming activation frames with dynamic in-place dequantization & hot-swapping
@@ -583,7 +526,7 @@ async fn handle_coordinator_connection(
     let mut out_act_buf = Vec::new();
 
     loop {
-        let frame_fut = ActivationFrame::decode_async(socket);
+        let frame_fut = channel.read_activation();
         let frame = match tokio::time::timeout(Duration::from_secs(3600), frame_fut).await {
             Ok(Ok(f)) => f,
             Ok(Err(_)) => break,
@@ -663,7 +606,7 @@ async fn handle_coordinator_connection(
             }
         }
 
-        if let Some(ref mut ds) = downstream_socket {
+        if let Some(ref mut ds) = downstream_channel {
             // Intermediate Node Execution: activations -> activations
             inst.evaluate_activations_to_activations(
                 &dequant_buf,
@@ -690,17 +633,13 @@ async fn handle_coordinator_connection(
                 frame.header.flags,
             );
 
-            let next_bytes = next_frame.encode();
-            ds.write_all(&next_bytes).await?;
-            ds.flush().await?;
+            ds.write_activation(&next_frame).await?;
 
-            // Await TokenResponseFrame from downstream
-            let token_resp = TokenResponseFrame::decode_async(ds).await?;
+            // Await encrypted TokenResponseFrame from downstream
+            let token_resp = ds.read_token_response().await?;
 
-            // Forward TokenResponseFrame back upstream
-            let resp_bytes = token_resp.encode();
-            socket.write_all(&resp_bytes).await?;
-            socket.flush().await?;
+            // Forward TokenResponseFrame back upstream over encrypted channel
+            channel.write_token_response(&token_resp).await?;
 
             let dtype_tag = match ActivationDtype::from_u8(frame.header.dtype) {
                 Ok(ActivationDtype::Int8PerRow) => "INT8-Row",
@@ -751,9 +690,7 @@ async fn handle_coordinator_connection(
                 eval_time_ms,
             };
 
-            let resp_bytes = resp.encode();
-            socket.write_all(&resp_bytes).await?;
-            socket.flush().await?;
+            channel.write_token_response(&resp).await?;
 
             let dtype_tag = match ActivationDtype::from_u8(frame.header.dtype) {
                 Ok(ActivationDtype::Int8PerRow) => "INT8-Row",
@@ -1099,26 +1036,17 @@ impl PipelineCoordinatorClient {
             }
         }
 
-        // Remote TCP Connection & Handshake Execution
-        let connect_start = Instant::now();
-        let mut stream = match tokio::time::timeout(
-            SOCKET_TIMEOUT,
-            TcpStream::connect(target_worker),
-        )
-        .await
+        // Remote TCP Connection & AMSH Mutual-Authentication Handshake Execution
+        if std::env::var("AEROMESH_WORKER_SECRET")
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
         {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                warn!(worker = %target_worker, error = %e, "Worker connection failed. Running in coordinator local mode.");
-                return Ok(());
-            }
-            Err(_) => {
-                warn!(worker = %target_worker, "Worker connection timed out. Running in coordinator local mode.");
-                return Ok(());
-            }
-        };
-        aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&stream);
+            warn!(worker = %target_worker, "🚨 AEROMESH_WORKER_SECRET is not set; skipping remote worker handshake");
+            return Ok(());
+        }
 
+        let connect_start = Instant::now();
         let total_stages = (self.worker_addrs.len() + 1) as u8;
         let downstream_peer = if self.worker_addrs.len() > 1 {
             self.worker_addrs[1..]
@@ -1141,16 +1069,9 @@ impl PipelineCoordinatorClient {
             (start as u32, end as u32)
         };
 
-        let worker_secret = std::env::var("AEROMESH_WORKER_SECRET").unwrap_or_default();
-        if worker_secret.trim().is_empty() {
-            warn!(worker = %target_worker, "🚨 AEROMESH_WORKER_SECRET is not set; skipping remote worker handshake");
-            return Ok(());
-        }
-        let auth_token: [u8; 32] = Sha256::digest(worker_secret.trim().as_bytes()).into();
-
         let req = HandshakeRequest {
             version: aeromesh_core::PROTOCOL_VERSION,
-            auth_token,
+            auth_token: [0u8; 32],
             stage_index: 1,
             total_stages,
             downstream_peer,
@@ -1162,40 +1083,23 @@ impl PipelineCoordinatorClient {
             checksum_prefix: "aeromesh-p2p".to_string(),
         };
 
-        let req_bytes = req.encode();
-        if let Err(e) = stream.write_all(&req_bytes).await {
-            warn!(error = %e, "Failed to send handshake to worker");
-            return Ok(());
-        }
-        let _ = stream.flush().await;
-
-        let resp_fut = HandshakeResponse::decode_async(&mut stream);
-        match tokio::time::timeout(SOCKET_TIMEOUT, resp_fut).await {
-            Ok(Ok(resp)) if resp.accepted => {
-                let mut diff = 0u8;
-                for (a, b) in resp.auth_token.iter().zip(auth_token.iter()) {
-                    diff |= a ^ b;
-                }
-                if diff != 0 {
-                    warn!(worker = %target_worker, "🚨 Worker handshake response failed mutual authentication check");
-                    return Ok(());
-                }
+        match establish_peer_stage(&target_worker.to_string(), "coordinator", req).await {
+            Ok((channel, _resp)) => {
                 let measured_rtt =
                     (connect_start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                 self.last_rtt_ms = Some(measured_rtt);
-                info!(worker = %target_worker, rtt_ms = measured_rtt, "✅ Handshake verified with mutual authentication. Connected to remote Stage 2 Worker via Tuned TCP Socket");
+                info!(
+                    worker = %target_worker,
+                    remote_id = %channel.remote_peer_id(),
+                    rtt_ms = measured_rtt,
+                    "✅ Handshake verified with nonce-bound mutual authentication. Connected to remote Stage 2 Worker via Encrypted Tuned TCP Socket"
+                );
                 self.transport = Some(PipelineTransport::Tcp(
-                    aeromesh_core::TcpPipelineTransport::new(stream)?,
+                    aeromesh_core::TcpPipelineTransport::new(channel),
                 ));
             }
-            Ok(Ok(resp)) => {
-                warn!(worker = %target_worker, error = %resp.error_message, "🚨 Worker rejected handshake");
-            }
-            Ok(Err(e)) => {
-                warn!(worker = %target_worker, error = %e, "🚨 Worker handshake response error or version mismatch");
-            }
-            Err(_) => {
-                warn!(worker = %target_worker, "Handshake response timed out from worker");
+            Err(e) => {
+                warn!(worker = %target_worker, error = %e, "🚨 Remote worker mutual authentication/handshake failed; running in coordinator local mode");
             }
         }
 
@@ -1852,5 +1756,274 @@ mod tests_pipeline_safety {
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         assert_eq!(client_without_instance.n_ctx(), 4096);
+    }
+}
+
+#[cfg(test)]
+mod tests_worker_auth {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn sample_handshake(stage_index: u8, total_stages: u8) -> HandshakeRequest {
+        HandshakeRequest {
+            version: aeromesh_core::PROTOCOL_VERSION,
+            auth_token: [0u8; 32],
+            stage_index,
+            total_stages,
+            downstream_peer: String::new(),
+            model_architecture: "llama".to_string(),
+            hidden_dim: 4096,
+            total_layers: 32,
+            worker_layer_start: 16,
+            worker_layer_end: 31,
+            checksum_prefix: "aeromesh-p2p".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_stage_relay_isolates_hop_tokens_and_avoids_static_digest() {
+        let secret_hop1 = "coordinator-relay-secret-alpha";
+        let secret_hop2 = "relay-tail-secret-beta";
+
+        let tail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tail_addr = tail_listener.local_addr().unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+
+        let wire_capture = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let capture_clone = wire_capture.clone();
+
+        // Passive wire tap between relay and tail worker.
+        let proxy_task = tokio::spawn(async move {
+            let (inbound, _) = proxy_listener.accept().await.unwrap();
+            let outbound = TcpStream::connect(tail_addr).await.unwrap();
+            let (mut in_r, mut in_w) = inbound.into_split();
+            let (mut out_r, mut out_w) = outbound.into_split();
+
+            let cap_a = capture_clone.clone();
+            let c2s = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match in_r.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            cap_a.lock().await.extend_from_slice(&buf[..n]);
+                            if out_w.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let cap_b = capture_clone;
+            let s2c = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match out_r.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            cap_b.lock().await.extend_from_slice(&buf[..n]);
+                            if in_w.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let _ = tokio::join!(c2s, s2c);
+        });
+
+        let tail_task = tokio::spawn(async move {
+            let (sock, _) = tail_listener.accept().await.unwrap();
+            let mut ch = SecureTcpChannel::accept_with_config(
+                sock,
+                secret_hop2,
+                "worker-tail",
+                &["worker-relay".to_string()],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+            let req = recv_verified_handshake_request(&mut ch).await.unwrap();
+            ch.write_handshake_response(&HandshakeResponse::ok_with_layers(
+                ch.resp_binding_token(),
+                16,
+            ))
+            .await
+            .unwrap();
+            req
+        });
+
+        let relay_task = tokio::spawn(async move {
+            let (sock, _) = relay_listener.accept().await.unwrap();
+            let mut up_ch = SecureTcpChannel::accept_with_config(
+                sock,
+                secret_hop1,
+                "worker-relay",
+                &["coordinator-1".to_string()],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+            let up_req = recv_verified_handshake_request(&mut up_ch).await.unwrap();
+
+            // Fresh per-hop downstream connection: do NOT forward up_req.auth_token.
+            let ds_sock = TcpStream::connect(proxy_addr).await.unwrap();
+            let ds_ch = SecureTcpChannel::connect_with_config(
+                ds_sock,
+                secret_hop2,
+                "worker-relay",
+                &["worker-tail".to_string()],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+            let ds_req = sample_handshake(up_req.stage_index + 1, up_req.total_stages);
+            let (_ds_ch, _ds_resp) = establish_peer_stage_on_channel(ds_ch, ds_req)
+                .await
+                .unwrap();
+
+            up_ch
+                .write_handshake_response(&HandshakeResponse::ok_with_layers(
+                    up_ch.resp_binding_token(),
+                    8,
+                ))
+                .await
+                .unwrap();
+            up_req
+        });
+
+        let coord_sock = TcpStream::connect(relay_addr).await.unwrap();
+        let coord_ch = SecureTcpChannel::connect_with_config(
+            coord_sock,
+            secret_hop1,
+            "coordinator-1",
+            &["worker-relay".to_string()],
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let (_coord_ch, coord_resp) =
+            establish_peer_stage_on_channel(coord_ch, sample_handshake(1, 3))
+                .await
+                .unwrap();
+        assert!(coord_resp.accepted);
+
+        let up_req = relay_task.await.unwrap();
+        let tail_req = tail_task.await.unwrap();
+        drop(proxy_task);
+
+        assert_ne!(
+            up_req.auth_token, tail_req.auth_token,
+            "Intermediate relay must mint fresh hop-bound token, never forward upstream token"
+        );
+
+        let wire = wire_capture.lock().await;
+        let static_h1: [u8; 32] = Sha256::digest(secret_hop1.as_bytes()).into();
+        let static_h2: [u8; 32] = Sha256::digest(secret_hop2.as_bytes()).into();
+        assert!(!wire.windows(32).any(|w| w == static_h1));
+        assert!(!wire.windows(32).any(|w| w == static_h2));
+        assert!(!wire.windows(4).any(|w| w == aeromesh_core::HANDSHAKE_REQ_MAGIC));
+        assert!(!wire.windows(4).any(|w| w == aeromesh_core::HANDSHAKE_RESP_MAGIC));
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_stage_rejects_forged_downstream_response_proof() {
+        let secret = "shared-pipeline-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let forged_server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ch = SecureTcpChannel::accept_with_config(
+                sock,
+                secret,
+                "bad-worker",
+                &[],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+            let _req = recv_verified_handshake_request(&mut ch).await.unwrap();
+            // Forge response carrying static Sha256(secret) instead of channel resp_binding_token().
+            let static_token: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+            ch.write_handshake_response(&HandshakeResponse::ok_with_layers(static_token, 4))
+                .await
+                .unwrap();
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let ch = SecureTcpChannel::connect_with_config(
+            sock,
+            secret,
+            "coordinator",
+            &[],
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let err = establish_peer_stage_on_channel(ch, sample_handshake(1, 2))
+            .await
+            .expect_err("Static/forged downstream response auth_token must fail closed");
+        assert!(
+            err.to_string()
+                .contains("channel-bound mutual authentication check"),
+            "Unexpected error: {}",
+            err
+        );
+
+        let _ = recv_verified_handshake_request; // ensure worker request verifier exercised
+        forged_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_worker_rejects_static_token_inside_handshake_request() {
+        let secret = "shared-pipeline-secret";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ch = SecureTcpChannel::accept_with_config(
+                sock,
+                secret,
+                "worker",
+                &[],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+            recv_verified_handshake_request(&mut ch).await
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let mut client_ch = SecureTcpChannel::connect_with_config(
+            sock,
+            secret,
+            "coordinator",
+            &[],
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let mut stale_req = sample_handshake(1, 2);
+        stale_req.auth_token = Sha256::digest(secret.as_bytes()).into();
+        client_ch.write_handshake_request(&stale_req).await.unwrap();
+
+        let res = server.await.unwrap();
+        assert!(res.is_err(), "Worker must reject un-bound static auth_token");
+        assert!(res
+            .unwrap_err()
+            .to_string()
+            .contains("channel-bound handshake token mismatch"));
     }
 }

@@ -17,6 +17,35 @@
         b.href = window.AEROMESH_API_BASE + '/';
         document.head.appendChild(b);
       }
+      window.getOperatorHeaders = function(extra) {
+        const headers = Object.assign({}, extra || {});
+        if (window.AEROMESH_OPERATOR_TOKEN) {
+          headers['X-AeroMesh-Operator-Token'] = window.AEROMESH_OPERATOR_TOKEN;
+        }
+        return headers;
+      };
+      if (typeof window.fetch === 'function') {
+        const _origFetch = window.fetch.bind(window);
+        window.fetch = function(input, init) {
+          try {
+            const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+            const resolved = new URL(urlStr, window.AEROMESH_API_BASE);
+            const apiOrigin = new URL(window.AEROMESH_API_BASE).origin;
+            if (resolved.origin === apiOrigin && window.AEROMESH_OPERATOR_TOKEN) {
+              const nextInit = Object.assign({}, init || {});
+              const headers = new Headers(
+                nextInit.headers || (typeof input !== 'string' && input && input.headers ? input.headers : undefined)
+              );
+              if (!headers.has('X-AeroMesh-Operator-Token')) {
+                headers.set('X-AeroMesh-Operator-Token', window.AEROMESH_OPERATOR_TOKEN);
+              }
+              nextInit.headers = headers;
+              return _origFetch(input, nextInit);
+            }
+          } catch (_) {}
+          return _origFetch(input, init);
+        };
+      }
     })();
   </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
