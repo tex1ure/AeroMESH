@@ -1,31 +1,30 @@
-//! One-Click Cluster Pairing & Encrypted Secret Sync (`aeromesh-pair-v1`).
+//! One-Click Cluster Pairing & Encrypted Secret Sync (`aeromesh-pair-v2`).
 //!
 //! Allows two AeroMESH PCs over Wi-Fi LAN or Tailscale to pair with a
-//! short-lived 6-digit PIN (or 1-line `AERO-...` invite code), cryptographically
-//! verify the code via PBKDF2-HMAC-SHA256 (100,000 rounds) + mutual HMAC-SHA256,
-//! exchange `AEROMESH_WORKER_SECRET` encrypted with SHA-256-CTR + Encrypt-then-MAC,
-//! and persist mutual peer metadata (GPU, endpoints, installed GGUF models, key
-//! fingerprint) in `<data_dir>/paired_peers.json`.
+//! short-lived 6-digit PIN (or 1-line `AERO-...` invite code), establish
+//! an authenticated session key via RFC 9382 SPAKE2-P256-SHA256-HKDF-HMAC
+//! (offline brute-force resistant PAKE), exchange `AEROMESH_WORKER_SECRET`
+//! sealed with RFC 8439 ChaCha20-Poly1305 AEAD bound to the transcript hash,
+//! and persist mutual peer metadata in `<data_dir>/paired_peers.json`.
 
 use std::collections::HashMap;
 use std::env;
-use std::net::{IpAddr, SocketAddr};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+use std::pin::Pin;
 #[cfg(target_os = "windows")]
 use std::process::Command;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::IntoResponse,
-    Json,
+use aeromesh_core::{
+    Spake2HostSession, Spake2JoinerSession, PAIR_MAX_FAILED_ATTEMPTS, PAIR_PROTOCOL_V2,
+    PAIR_PROTOCOL_VERSION, PAIR_SESSION_TTL_SECS,
 };
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -34,9 +33,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 pub const DEFAULT_PAIR_PORT: u16 = 50053;
-const PAIR_SESSION_TTL_SECS: u64 = 300;
-const PAIR_MAX_FAILED_ATTEMPTS: u32 = 5;
-const PAIR_PBKDF2_ITERS: u32 = 100_000;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
 #[cfg(target_os = "windows")]
@@ -60,11 +56,14 @@ pub struct PairedPeer {
 pub struct ActivePairSession {
     pub pin: String,
     pub port: u16,
-    pub salt: [u8; 16],
+    pub bind_host: String,
+    pub transport_scope: String,
     pub expires_at: u64,
     pub failed_attempts: Arc<AtomicU32>,
     pub paired_count: Arc<AtomicU32>,
     pub active: Arc<AtomicBool>,
+    pub pin_exhausted: Arc<AtomicBool>,
+    pub attempt_lock: Arc<tokio::sync::Mutex<()>>,
     pub shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -93,6 +92,7 @@ pub struct PairingState {
     pub key_epoch: Arc<AtomicU64>,
     pub rotation_lock: Arc<tokio::sync::Mutex<()>>,
     pub coordinator: Option<Arc<dyn ManagedWorkerCoordinator>>,
+    pub last_pin_exhausted: Arc<AtomicBool>,
 }
 
 impl Default for PairingState {
@@ -107,8 +107,66 @@ impl Default for PairingState {
             key_epoch: Arc::new(AtomicU64::new(initial_epoch)),
             rotation_lock: Arc::new(tokio::sync::Mutex::new(())),
             coordinator: None,
+            last_pin_exhausted: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+fn is_tailscale_ipv4(ip: &str) -> bool {
+    ip.trim()
+        .parse::<Ipv4Addr>()
+        .map(|addr| {
+            let oct = addr.octets();
+            oct[0] == 100 && (64..=127).contains(&oct[1])
+        })
+        .unwrap_or(false)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim();
+    if clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1" {
+        return true;
+    }
+    clean
+        .parse::<IpAddr>()
+        .map(|a| a.is_loopback())
+        .unwrap_or(false)
+}
+
+fn overlay_only_enabled() -> bool {
+    env::var("AEROMESH_PAIRING_BIND_OVERLAY_ONLY")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn resolve_pair_bind_host(
+    requested: Option<&str>,
+    ts_ip: &str,
+) -> Result<(String, String), String> {
+    if overlay_only_enabled() {
+        if !is_tailscale_ipv4(ts_ip) {
+            return Err(
+                "AEROMESH_PAIRING_BIND_OVERLAY_ONLY is enabled, but no active Tailscale IPv4 interface was found."
+                    .to_string(),
+            );
+        }
+        return Ok((ts_ip.to_string(), "tailscale".to_string()));
+    }
+    let clean = requested.unwrap_or("0.0.0.0").trim();
+    let bind = if clean.is_empty() { "0.0.0.0" } else { clean };
+    if is_loopback_host(bind) {
+        return Ok((bind.to_string(), "loopback".to_string()));
+    }
+    if is_tailscale_ipv4(bind) || is_tailscale_ipv4(ts_ip) {
+        return Ok((bind.to_string(), "tailscale".to_string()));
+    }
+    Ok((bind.to_string(), "lan".to_string()))
 }
 
 /// Calls a managed engine process's loopback `/internal/rotate-cluster-key`
@@ -148,7 +206,10 @@ pub async fn dispatch_supervisor_rotation(
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown error");
-        return Err(format!("Control endpoint rejected rotation ({}): {}", status, err));
+        return Err(format!(
+            "Control endpoint rejected rotation ({}): {}",
+            status, err
+        ));
     }
 
     let epoch = payload.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -268,10 +329,7 @@ fn local_gpu_summary() -> String {
         for p in candidates {
             if let Ok(out) = Command::new(p)
                 .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "--query-gpu=name,memory.total",
-                    "--format=csv,noheader",
-                ])
+                .args(["--query-gpu=name,memory.total", "--format=csv,noheader"])
                 .output()
             {
                 if out.status.success() {
@@ -320,167 +378,6 @@ fn preferred_worker_endpoint(wifi_ip: &str, tailscale_ip: &str) -> String {
     } else {
         format!("{}:50052", wifi_ip)
     }
-}
-
-// ---------------------------------------------------------------------------
-// Pure-Rust Protocol Cryptography (`aeromesh-pair-v1`)
-// Identical bit-for-bit to Python's `app.py` implementation so Rust and Python
-// nodes can pair seamlessly across Windows/Linux/macOS.
-// ---------------------------------------------------------------------------
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let res = outer.finalize();
-
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&res);
-    out
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-/// PBKDF2-HMAC-SHA256 (RFC 2898) producing 32 bytes (single block).
-fn pbkdf2_hmac_sha256_32(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-
-    let mut u = hmac_sha256(password, &salt_block);
-    let mut out = u;
-    for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
-        for i in 0..32 {
-            out[i] ^= u[i];
-        }
-    }
-    out
-}
-
-struct SessionKeys {
-    auth_key: [u8; 32],
-    enc_key: [u8; 32],
-    mac_key: [u8; 32],
-}
-
-fn derive_session_keys(pin_digits: &str, salt: &[u8], host_nonce: &[u8], client_nonce: &[u8]) -> SessionKeys {
-    let mut kdf_salt = Vec::with_capacity(salt.len() + host_nonce.len() + client_nonce.len());
-    kdf_salt.extend_from_slice(salt);
-    kdf_salt.extend_from_slice(host_nonce);
-    kdf_salt.extend_from_slice(client_nonce);
-
-    let master = pbkdf2_hmac_sha256_32(pin_digits.as_bytes(), &kdf_salt, PAIR_PBKDF2_ITERS);
-
-    let derive_sub = |label: &[u8]| -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(master);
-        h.update(label);
-        let d = h.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&d);
-        out
-    };
-
-    SessionKeys {
-        auth_key: derive_sub(b"aeromesh-pair-v1-auth"),
-        enc_key: derive_sub(b"aeromesh-pair-v1-enc"),
-        mac_key: derive_sub(b"aeromesh-pair-v1-mac"),
-    }
-}
-
-fn sha256_ctr_xor(enc_key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut counter: u32 = 0;
-    for chunk in data.chunks(32) {
-        let mut h = Sha256::new();
-        h.update(enc_key);
-        h.update(iv);
-        h.update(counter.to_be_bytes());
-        let block = h.finalize();
-        for (i, &b) in chunk.iter().enumerate() {
-            out.push(b ^ block[i]);
-        }
-        counter = counter.wrapping_add(1);
-    }
-    out
-}
-
-fn encrypt_and_mac(enc_key: &[u8; 32], mac_key: &[u8; 32], plaintext: &[u8]) -> ([u8; 16], Vec<u8>, [u8; 32]) {
-    let iv = random_bytes::<16>();
-    let ciphertext = sha256_ctr_xor(enc_key, &iv, plaintext);
-    let mut mac_input = Vec::with_capacity(16 + ciphertext.len());
-    mac_input.extend_from_slice(&iv);
-    mac_input.extend_from_slice(&ciphertext);
-    let tag = hmac_sha256(mac_key, &mac_input);
-    (iv, ciphertext, tag)
-}
-
-fn verify_and_decrypt(
-    enc_key: &[u8; 32],
-    mac_key: &[u8; 32],
-    iv: &[u8],
-    ciphertext: &[u8],
-    tag: &[u8],
-) -> Result<Vec<u8>, String> {
-    if iv.len() != 16 || tag.len() != 32 {
-        return Err("Invalid encrypted payload framing.".to_string());
-    }
-    let mut mac_input = Vec::with_capacity(16 + ciphertext.len());
-    mac_input.extend_from_slice(iv);
-    mac_input.extend_from_slice(ciphertext);
-    let expected_tag = hmac_sha256(mac_key, &mac_input);
-    if !ct_eq(&expected_tag, tag) {
-        return Err("Cryptographic integrity check failed on synced payload.".to_string());
-    }
-    let mut iv_arr = [0u8; 16];
-    iv_arr.copy_from_slice(iv);
-    Ok(sha256_ctr_xor(enc_key, &iv_arr, ciphertext))
-}
-
-fn compute_client_proof(auth_key: &[u8; 32], client_nonce: &[u8], host_nonce: &[u8]) -> [u8; 32] {
-    let mut msg = Vec::with_capacity(13 + client_nonce.len() + host_nonce.len());
-    msg.extend_from_slice(b"client-proof:");
-    msg.extend_from_slice(client_nonce);
-    msg.extend_from_slice(host_nonce);
-    hmac_sha256(auth_key, &msg)
-}
-
-fn compute_host_proof(auth_key: &[u8; 32], host_nonce: &[u8], client_nonce: &[u8]) -> [u8; 32] {
-    let mut msg = Vec::with_capacity(11 + host_nonce.len() + client_nonce.len());
-    msg.extend_from_slice(b"host-proof:");
-    msg.extend_from_slice(host_nonce);
-    msg.extend_from_slice(client_nonce);
-    hmac_sha256(auth_key, &msg)
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +448,9 @@ fn parse_join_target(
             host_part = h.trim().to_string();
             pin_part = p.trim().to_string();
         } else {
-            return Err("Invalid invite code format (expected AERO-<ip>:50053-<6-digit-pin>).".to_string());
+            return Err(
+                "Invalid invite code format (expected AERO-<ip>:50053-<6-digit-pin>).".to_string(),
+            );
         }
     }
 
@@ -587,7 +486,9 @@ fn parse_join_target(
         if let IpAddr::V4(v4) = ip {
             let oct = v4.octets();
             if oct[0] == 169 && oct[1] == 254 {
-                return Err("Link-local metadata addresses are not permitted for pairing.".to_string());
+                return Err(
+                    "Link-local metadata addresses are not permitted for pairing.".to_string(),
+                );
             }
         }
     } else {
@@ -643,16 +544,12 @@ async fn handle_pair_client(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     session: ActivePairSession,
+    key_epoch: u64,
+    last_pin_exhausted: Arc<AtomicBool>,
 ) {
     let (rd, mut wr) = stream.split();
     let mut reader = BufReader::new(rd);
 
-    let first_msg = match read_bounded_json_line(&mut reader).await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-
-    let op = first_msg.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let wifi_ip = local_wifi_ip();
     let ts_ip = local_tailscale_ip();
     let node_name = local_node_name();
@@ -662,24 +559,91 @@ async fn handle_pair_client(
     let secret = current_worker_secret();
     let fp = secret_fingerprint(&secret);
 
-    let now = now_unix_secs();
-    if !session.active.load(Ordering::Relaxed) || now >= session.expires_at {
-        let _ = write_json_line(&mut wr, &json!({"ok": false, "error": "Pairing session expired."})).await;
+    let (session_id, pake_session) = {
+        let _guard = session.attempt_lock.lock().await;
+        let now = now_unix_secs();
+        let exhausted = session.pin_exhausted.load(Ordering::Relaxed);
+        let consumed = session.paired_count.load(Ordering::Relaxed) > 0;
+        if exhausted
+            || consumed
+            || !session.active.load(Ordering::Relaxed)
+            || now >= session.expires_at
+        {
+            let err_code = if exhausted {
+                "pin_exhausted"
+            } else {
+                "pairing_session_unavailable"
+            };
+            let _ = write_json_line(
+                &mut wr,
+                &json!({
+                    "ok": false,
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "error": err_code,
+                    "detail": "Pairing session expired, exhausted, or already consumed."
+                }),
+            )
+            .await;
+            return;
+        }
+
+        let sid = hex::encode(random_bytes::<16>());
+        let pin_copy = session.pin.clone();
+        let host_copy = node_name.clone();
+        let sid_copy = sid.clone();
+        let pake_res = tokio::task::spawn_blocking(move || {
+            Spake2HostSession::new(host_copy, sid_copy, &pin_copy)
+        })
+        .await;
+        match pake_res {
+            Ok(Ok(pake)) => (sid, pake),
+            _ => return,
+        }
+    };
+
+    let init_banner = json!({
+        "ok": true,
+        "op": "PAIR_INIT",
+        "protocol": PAIR_PROTOCOL_V2,
+        "version": PAIR_PROTOCOL_VERSION,
+        "session_id": session_id,
+        "host_id": node_name,
+        "pB": hex::encode(pake_session.public_message_bytes()),
+        "node_name": node_name,
+        "gpu": gpu,
+        "wifi_ip": wifi_ip,
+        "tailscale_ip": ts_ip,
+        "worker_endpoint": worker_endpoint,
+        "models": models,
+        "cluster_fingerprint": fp,
+        "transport_scope": session.transport_scope,
+        "expires_in": session.expires_at.saturating_sub(now_unix_secs())
+    });
+    if write_json_line(&mut wr, &init_banner).await.is_err() {
         return;
     }
 
+    let auth_msg = match read_bounded_json_line(&mut reader).await {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+
+    let op = auth_msg.get("op").and_then(|v| v.as_str()).unwrap_or("");
     if op == "probe" {
         let _ = write_json_line(
             &mut wr,
             &json!({
                 "ok": true,
-                "protocol": "aeromesh-pair-v1",
+                "protocol": PAIR_PROTOCOL_V2,
+                "version": PAIR_PROTOCOL_VERSION,
                 "node_name": node_name,
                 "gpu": gpu,
                 "wifi_ip": wifi_ip,
                 "tailscale_ip": ts_ip,
                 "pair_port": session.port,
-                "expires_in": session.expires_at.saturating_sub(now),
+                "transport_scope": session.transport_scope,
+                "expires_in": session.expires_at.saturating_sub(now_unix_secs()),
                 "cluster_fingerprint": fp
             }),
         )
@@ -687,137 +651,197 @@ async fn handle_pair_client(
         return;
     }
 
-    if op != "hello" {
-        let _ = write_json_line(&mut wr, &json!({"ok": false, "error": "Expected hello or probe."})).await;
-        return;
-    }
-
-    let client_nonce_hex = first_msg
-        .get("client_nonce")
+    let proto = auth_msg
+        .get("protocol")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let Ok(client_nonce) = hex::decode(client_nonce_hex) else {
-        let _ = write_json_line(&mut wr, &json!({"ok": false, "error": "Invalid client nonce."})).await;
-        return;
-    };
-    if client_nonce.len() != 16 {
-        let _ = write_json_line(&mut wr, &json!({"ok": false, "error": "Invalid client nonce length."})).await;
-        return;
-    }
-
-    let host_nonce = random_bytes::<16>();
-    let challenge = json!({
-        "ok": true,
-        "protocol": "aeromesh-pair-v1",
-        "host_nonce": hex::encode(host_nonce),
-        "salt": hex::encode(session.salt),
-        "node_name": node_name,
-        "gpu": gpu,
-        "wifi_ip": wifi_ip,
-        "tailscale_ip": ts_ip,
-        "worker_endpoint": worker_endpoint,
-        "models": models,
-        "cluster_fingerprint": fp
-    });
-    if write_json_line(&mut wr, &challenge).await.is_err() {
+    let ver = auth_msg
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if proto != PAIR_PROTOCOL_V2 || ver != u64::from(PAIR_PROTOCOL_VERSION) || op != "PAIR_AUTH" {
+        let _ = write_json_line(
+            &mut wr,
+            &json!({
+                "ok": false,
+                "protocol": PAIR_PROTOCOL_V2,
+                "version": PAIR_PROTOCOL_VERSION,
+                "error": "unsupported_pairing_protocol",
+                "min_version": PAIR_PROTOCOL_VERSION,
+                "detail": "Peer sent an unsupported or legacy pairing frame; aeromesh-pair-v2 is required."
+            }),
+        )
+        .await;
         return;
     }
 
-    let verify_msg = match read_bounded_json_line(&mut reader).await {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    if verify_msg.get("op").and_then(|v| v.as_str()) != Some("verify") {
-        let _ = write_json_line(&mut wr, &json!({"ok": false, "error": "Expected verify step."})).await;
+    if auth_msg.get("session_id").and_then(|v| v.as_str()) != Some(session_id.as_str()) {
+        let _ = write_json_line(
+            &mut wr,
+            &json!({
+                "ok": false,
+                "protocol": PAIR_PROTOCOL_V2,
+                "version": PAIR_PROTOCOL_VERSION,
+                "error": "session_mismatch",
+                "detail": "Pairing session ID mismatch."
+            }),
+        )
+        .await;
         return;
     }
 
-    let proof_hex = verify_msg
-        .get("proof")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let Ok(proof_bytes) = hex::decode(proof_hex) else {
-        let _ = write_json_line(&mut wr, &json!({"ok": false, "error": "Malformed proof."})).await;
-        return;
-    };
-
-    let pin_copy = session.pin.clone();
-    let salt_copy = session.salt;
-    let cn_copy = client_nonce.clone();
-    let keys = tokio::task::spawn_blocking(move || {
-        derive_session_keys(&pin_copy, &salt_copy, &host_nonce, &cn_copy)
-    })
-    .await
-    .unwrap();
-
-    let expected_proof = compute_client_proof(&keys.auth_key, &client_nonce, &host_nonce);
-    if !ct_eq(&expected_proof, &proof_bytes) {
-        let fails = session.failed_attempts.fetch_add(1, Ordering::Relaxed) + 1;
-        if fails >= PAIR_MAX_FAILED_ATTEMPTS {
-            session.active.store(false, Ordering::Relaxed);
-            if let Ok(mut tx) = session.shutdown_tx.lock() {
-                if let Some(s) = tx.take() {
-                    let _ = s.send(());
-                }
-            }
-            let _ = write_json_line(
-                &mut wr,
-                &json!({"ok": false, "error": "Too many invalid attempts. Pairing session locked and closed."}),
-            )
-            .await;
-        } else {
-            let remaining = PAIR_MAX_FAILED_ATTEMPTS.saturating_sub(fails);
-            let _ = write_json_line(
-                &mut wr,
-                &json!({"ok": false, "error": format!("Invalid pairing code ({} attempts left).", remaining)}),
-            )
-            .await;
-        }
-        return;
-    }
-
-    // Proof verified! Encrypt the cluster secret with Encrypt-then-MAC.
-    let secret_payload = json!({
-        "worker_secret": secret,
-        "cluster_fingerprint": fp
-    })
-    .to_string();
-    let (iv, ciphertext, tag) = encrypt_and_mac(&keys.enc_key, &keys.mac_key, secret_payload.as_bytes());
-    let host_proof = compute_host_proof(&keys.auth_key, &host_nonce, &client_nonce);
-
-    // Record joining peer in local paired_peers.json
-    let peer_node_name = first_msg
-        .get("node_name")
+    let joiner_id = auth_msg
+        .get("joiner_id")
+        .or_else(|| auth_msg.get("node_name"))
         .and_then(|v| v.as_str())
         .unwrap_or("Remote-Node")
         .chars()
         .take(80)
         .collect::<String>();
-    let peer_gpu = first_msg
+
+    let pa_bytes = auth_msg
+        .get("pA")
+        .and_then(|v| v.as_str())
+        .and_then(|s| hex::decode(s).ok())
+        .unwrap_or_default();
+    let confirm_joiner = auth_msg
+        .get("confirm_joiner")
+        .and_then(|v| v.as_str())
+        .and_then(|s| hex::decode(s).ok())
+        .unwrap_or_default();
+
+    let secret_payload = json!({
+        "worker_secret": secret,
+        "cluster_fingerprint": fp,
+        "key_epoch": key_epoch,
+        "host_id": node_name
+    })
+    .to_string();
+
+    let finish_out = {
+        let _guard = session.attempt_lock.lock().await;
+        let now = now_unix_secs();
+        let exhausted = session.pin_exhausted.load(Ordering::Relaxed);
+        let fails_so_far = session.failed_attempts.load(Ordering::Relaxed);
+        let consumed = session.paired_count.load(Ordering::Relaxed) > 0;
+        if exhausted
+            || fails_so_far >= PAIR_MAX_FAILED_ATTEMPTS
+            || consumed
+            || !session.active.load(Ordering::Relaxed)
+            || now >= session.expires_at
+        {
+            let err_code = if exhausted || fails_so_far >= PAIR_MAX_FAILED_ATTEMPTS {
+                "pin_exhausted"
+            } else {
+                "pairing_session_unavailable"
+            };
+            let _ = write_json_line(
+                &mut wr,
+                &json!({
+                    "ok": false,
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "error": err_code,
+                    "detail": "Pairing session locked, expired, or already completed."
+                }),
+            )
+            .await;
+            return;
+        }
+
+        match pake_session.finish_and_seal(
+            &joiner_id,
+            &pa_bytes,
+            &confirm_joiner,
+            secret_payload.as_bytes(),
+        ) {
+            Ok(out) => {
+                session.paired_count.fetch_add(1, Ordering::Relaxed);
+                session.active.store(false, Ordering::Relaxed);
+                out
+            }
+            Err(e) => {
+                let fails = session.failed_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                if fails >= PAIR_MAX_FAILED_ATTEMPTS {
+                    session.pin_exhausted.store(true, Ordering::Relaxed);
+                    last_pin_exhausted.store(true, Ordering::Relaxed);
+                    session.active.store(false, Ordering::Relaxed);
+                    if let Ok(mut tx) = session.shutdown_tx.lock() {
+                        if let Some(s) = tx.take() {
+                            let _ = s.send(());
+                        }
+                    }
+                    let _ = write_json_line(
+                        &mut wr,
+                        &json!({
+                            "ok": false,
+                            "protocol": PAIR_PROTOCOL_V2,
+                            "version": PAIR_PROTOCOL_VERSION,
+                            "error": "pin_exhausted",
+                            "attempts_remaining": 0,
+                            "detail": "Too many invalid pairing attempts. Pairing session locked and closed."
+                        }),
+                    )
+                    .await;
+                } else {
+                    let remaining = PAIR_MAX_FAILED_ATTEMPTS.saturating_sub(fails);
+                    let err_str = e.to_string();
+                    let err_code = if err_str.contains("point") || err_str.contains("curve") {
+                        "invalid_point"
+                    } else {
+                        "invalid_pin"
+                    };
+                    let _ = write_json_line(
+                        &mut wr,
+                        &json!({
+                            "ok": false,
+                            "protocol": PAIR_PROTOCOL_V2,
+                            "version": PAIR_PROTOCOL_VERSION,
+                            "error": err_code,
+                            "attempts_remaining": remaining,
+                            "detail": format!("Invalid pairing credentials ({} attempts remaining).", remaining)
+                        }),
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
+    };
+
+    // Record joining peer in local paired_peers.json
+    let peer_node_name = auth_msg
+        .get("node_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&joiner_id)
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let peer_gpu = auth_msg
         .get("gpu")
         .and_then(|v| v.as_str())
         .unwrap_or("GPU / CPU")
         .chars()
         .take(120)
         .collect::<String>();
-    let peer_wifi = first_msg
+    let peer_wifi = auth_msg
         .get("wifi_ip")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty() && *s != "127.0.0.1")
         .map(|s| s.to_string())
         .unwrap_or_else(|| peer_addr.ip().to_string());
-    let peer_ts = first_msg
+    let peer_ts = auth_msg
         .get("tailscale_ip")
         .and_then(|v| v.as_str())
         .unwrap_or("Not Connected")
         .to_string();
-    let peer_worker_ep = first_msg
+    let peer_worker_ep = auth_msg
         .get("worker_endpoint")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty() && !s.starts_with("127.0.0.1"))
         .map(|s| s.to_string())
         .unwrap_or_else(|| preferred_worker_endpoint(&peer_wifi, &peer_ts));
-    let peer_models: Vec<String> = first_msg
+    let peer_models: Vec<String> = auth_msg
         .get("models")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -842,19 +866,28 @@ async fn handle_pair_client(
         paired_at: ts_now,
         last_seen_at: ts_now,
     });
-    session.paired_count.fetch_add(1, Ordering::Relaxed);
 
     let _ = write_json_line(
         &mut wr,
         &json!({
             "ok": true,
-            "host_proof": hex::encode(host_proof),
-            "iv": hex::encode(iv),
-            "ciphertext": hex::encode(ciphertext),
-            "tag": hex::encode(tag)
+            "op": "PAIR_FINISH",
+            "protocol": PAIR_PROTOCOL_V2,
+            "version": PAIR_PROTOCOL_VERSION,
+            "session_id": session_id,
+            "confirm_host": hex::encode(finish_out.confirm_host),
+            "nonce": hex::encode(finish_out.nonce),
+            "ciphertext": hex::encode(finish_out.ciphertext)
         }),
     )
     .await;
+
+    // Close ephemeral listener cleanly after single-use consumption.
+    if let Ok(mut tx) = session.shutdown_tx.lock() {
+        if let Some(s) = tx.take() {
+            let _ = s.send(());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -868,13 +901,19 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
     let ts_ip = local_tailscale_ip();
     let local_models = local_llm_models();
     let now = now_unix_secs();
+    let (_, default_scope) = resolve_pair_bind_host(None, &ts_ip)
+        .unwrap_or_else(|_| ("0.0.0.0".to_string(), "lan".to_string()));
 
+    let mut active_scope = default_scope;
     let mut active_session_json = Value::Null;
     if let Ok(mut guard) = state.session.lock() {
         if let Some(sess) = guard.as_ref() {
-            let alive = sess.active.load(Ordering::Relaxed) && now < sess.expires_at;
+            let alive = sess.active.load(Ordering::Relaxed)
+                && !sess.pin_exhausted.load(Ordering::Relaxed)
+                && now < sess.expires_at;
             if alive {
-                let primary_host = if !ts_ip.is_empty() && ts_ip != "Not Connected" && ts_ip.contains('.') {
+                active_scope = sess.transport_scope.clone();
+                let primary_host = if is_tailscale_ipv4(&ts_ip) {
                     &ts_ip
                 } else {
                     &wifi_ip
@@ -883,6 +922,9 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
                 let invite_primary = format!("AERO-{}:{}-{}", primary_host, sess.port, sess.pin);
                 active_session_json = json!({
                     "active": true,
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "protocol_version": PAIR_PROTOCOL_VERSION,
+                    "transport_scope": sess.transport_scope,
                     "pin": sess.pin,
                     "pin_formatted": format_pin_display(&sess.pin),
                     "port": sess.port,
@@ -890,6 +932,7 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
                     "failed_attempts": sess.failed_attempts.load(Ordering::Relaxed),
                     "max_attempts": PAIR_MAX_FAILED_ATTEMPTS,
                     "paired_count": sess.paired_count.load(Ordering::Relaxed),
+                    "pin_exhausted": sess.pin_exhausted.load(Ordering::Relaxed),
                     "invite_code": invite_primary,
                     "invite_lan": invite_lan
                 });
@@ -934,6 +977,11 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
         "worker_endpoint": preferred_worker_endpoint(&wifi_ip, &ts_ip),
         "secret_configured": !secret.trim().is_empty(),
         "cluster_fingerprint": fp,
+        "protocol": PAIR_PROTOCOL_V2,
+        "protocol_version": PAIR_PROTOCOL_VERSION,
+        "transport_scope": active_scope,
+        "overlay_only": overlay_only_enabled(),
+        "pin_exhausted": state.last_pin_exhausted.load(Ordering::Relaxed),
         "local_models": local_models,
         "session": active_session_json,
         "paired_peers": peers
@@ -957,11 +1005,19 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
         }
     }
 
+    let ts_ip = local_tailscale_ip();
+    let (bind_host, transport_scope) = match resolve_pair_bind_host(None, &ts_ip) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"detail": e})));
+        }
+    };
+
     // Bind ephemeral TCP pairing listener on 50053..=50058
     let mut listener_opt = None;
     let mut bound_port = DEFAULT_PAIR_PORT;
     for port in DEFAULT_PAIR_PORT..=(DEFAULT_PAIR_PORT + 5) {
-        if let Ok(l) = TcpListener::bind(("0.0.0.0", port)).await {
+        if let Ok(l) = TcpListener::bind((bind_host.as_str(), port)).await {
             listener_opt = Some(l);
             bound_port = port;
             break;
@@ -970,23 +1026,28 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
     let Some(listener) = listener_opt else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": "Could not bind pairing port 50053 (check firewall or existing session)."})),
+            Json(
+                json!({"detail": format!("Could not bind pairing port 50053 on {} (check firewall or existing session).", bind_host)}),
+            ),
         );
     };
 
     let pin = generate_six_digit_pin();
-    let salt = random_bytes::<16>();
     let expires_at = now_unix_secs() + PAIR_SESSION_TTL_SECS;
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    state.last_pin_exhausted.store(false, Ordering::Relaxed);
 
     let session = ActivePairSession {
         pin,
         port: bound_port,
-        salt,
+        bind_host,
+        transport_scope,
         expires_at,
         failed_attempts: Arc::new(AtomicU32::new(0)),
         paired_count: Arc::new(AtomicU32::new(0)),
         active: Arc::new(AtomicBool::new(true)),
+        pin_exhausted: Arc::new(AtomicBool::new(false)),
+        attempt_lock: Arc::new(tokio::sync::Mutex::new(())),
         shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
     };
 
@@ -996,6 +1057,8 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
 
     let state_clone = state.clone();
     let sess_loop = session.clone();
+    let key_epoch = state.key_epoch.load(Ordering::Relaxed);
+    let last_exhausted = state.last_pin_exhausted.clone();
     tokio::spawn(async move {
         let sleep_ttl = tokio::time::sleep(Duration::from_secs(PAIR_SESSION_TTL_SECS));
         tokio::pin!(sleep_ttl);
@@ -1014,8 +1077,9 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
                     }
                     if let Ok((stream, addr)) = accept_res {
                         let s_ref = sess_loop.clone();
+                        let lex_ref = last_exhausted.clone();
                         tokio::spawn(async move {
-                            handle_pair_client(stream, addr, s_ref).await;
+                            handle_pair_client(stream, addr, s_ref, key_epoch, lex_ref).await;
                         });
                     }
                 }
@@ -1075,18 +1139,24 @@ pub async fn post_pair_join(
     };
 
     let target = format!("{}:{}", host, port);
-    let mut stream = match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&target)).await {
+    let mut stream = match tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&target))
+        .await
+    {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"detail": format!("Could not connect to pairing host {}: {}", target, e)})),
+                Json(
+                    json!({"detail": format!("Could not connect to pairing host {}: {}", target, e)}),
+                ),
             )
         }
         Err(_) => {
             return (
                 StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({"detail": format!("Timed out connecting to pairing host {} (ensure 'Host Pairing Session' is open on that PC and port {} is allowed).", target, port)})),
+                Json(
+                    json!({"detail": format!("Timed out connecting to pairing host {} (ensure 'Host Pairing Session' is open on that PC and port {} is allowed).", target, port)}),
+                ),
             )
         }
     };
@@ -1094,13 +1164,118 @@ pub async fn post_pair_join(
     let (rd, mut wr) = stream.split();
     let mut reader = BufReader::new(rd);
 
-    let client_nonce = random_bytes::<16>();
+    let init_msg = match read_bounded_json_line(&mut reader).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"detail": e}))),
+    };
+    if init_msg.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = init_msg
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Host rejected pairing connection.");
+        if err == "pin_exhausted" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(
+                    json!({"detail": "pin_exhausted: Host pairing session is locked after too many wrong attempts. Start a new pairing session on the host."}),
+                ),
+            );
+        }
+        let msg = init_msg
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or(err);
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail": msg})));
+    }
+
+    let host_proto = init_msg
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let host_ver = init_msg
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if host_proto != PAIR_PROTOCOL_V2 || host_ver != u64::from(PAIR_PROTOCOL_VERSION) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"detail": "unsupported_pairing_protocol: Peer is running an older incompatible pairing protocol; update the peer node before pairing."}),
+            ),
+        );
+    }
+
+    let session_id = init_msg
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let host_id = init_msg
+        .get("host_id")
+        .or_else(|| init_msg.get("node_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&host)
+        .trim()
+        .to_string();
+    let pb_bytes = match init_msg
+        .get("pB")
+        .and_then(|v| v.as_str())
+        .and_then(|s| hex::decode(s).ok())
+        .filter(|b| b.len() == 65)
+    {
+        Some(b) => b,
+        None => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"detail": "Invalid SPAKE2 pB point in pairing handshake."})),
+            )
+        }
+    };
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"detail": "Missing pairing session_id from host."})),
+        );
+    }
+
+    let my_name = local_node_name();
     let my_wifi = local_wifi_ip();
     let my_ts = local_tailscale_ip();
-    let hello = json!({
-        "op": "hello",
-        "protocol": "aeromesh-pair-v1",
-        "client_nonce": hex::encode(client_nonce),
+    let my_name_copy = my_name.clone();
+    let pin_copy = pin_digits.clone();
+    let host_id_copy = host_id.clone();
+    let session_id_copy = session_id.clone();
+    let (mut joiner_session, j_start) = match tokio::task::spawn_blocking(move || {
+        let mut js = Spake2JoinerSession::new(my_name_copy, &pin_copy)?;
+        let out = js.start(&host_id_copy, &session_id_copy, &pb_bytes)?;
+        Ok::<_, anyhow::Error>((js, out))
+    })
+    .await
+    {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"detail": format!("SPAKE2 handshake failed: {}", e)})),
+            )
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("SPAKE2 task failed: {}", e)})),
+            )
+        }
+    };
+
+    let auth_frame = json!({
+        "op": "PAIR_AUTH",
+        "protocol": PAIR_PROTOCOL_V2,
+        "version": PAIR_PROTOCOL_VERSION,
+        "session_id": session_id,
+        "joiner_id": my_name,
+        "pA": hex::encode(j_start.pa),
+        "confirm_joiner": hex::encode(j_start.confirm_joiner),
         "node_name": local_node_name(),
         "gpu": local_gpu_summary(),
         "wifi_ip": my_wifi,
@@ -1108,67 +1283,7 @@ pub async fn post_pair_join(
         "worker_endpoint": preferred_worker_endpoint(&my_wifi, &my_ts),
         "models": local_llm_models()
     });
-    if let Err(e) = write_json_line(&mut wr, &hello).await {
-        return (StatusCode::BAD_GATEWAY, Json(json!({"detail": e})));
-    }
-
-    let challenge = match read_bounded_json_line(&mut reader).await {
-        Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"detail": e}))),
-    };
-    if challenge.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let msg = challenge
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Host rejected pairing hello.");
-        return (StatusCode::BAD_REQUEST, Json(json!({"detail": msg})));
-    }
-
-    let host_nonce = match challenge
-        .get("host_nonce")
-        .and_then(|v| v.as_str())
-        .and_then(|s| hex::decode(s).ok())
-        .filter(|b| b.len() == 16)
-    {
-        Some(b) => b,
-        None => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"detail": "Invalid host nonce in pairing handshake."})),
-            )
-        }
-    };
-    let salt = match challenge
-        .get("salt")
-        .and_then(|v| v.as_str())
-        .and_then(|s| hex::decode(s).ok())
-        .filter(|b| b.len() == 16)
-    {
-        Some(b) => b,
-        None => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({"detail": "Invalid salt in pairing handshake."})),
-            )
-        }
-    };
-
-    let hn_copy = host_nonce.clone();
-    let salt_copy = salt.clone();
-    let pin_copy = pin_digits.clone();
-    let keys = tokio::task::spawn_blocking(move || {
-        derive_session_keys(&pin_copy, &salt_copy, &hn_copy, &client_nonce)
-    })
-    .await
-    .unwrap();
-
-    let proof = compute_client_proof(&keys.auth_key, &client_nonce, &host_nonce);
-    if let Err(e) = write_json_line(
-        &mut wr,
-        &json!({"op": "verify", "proof": hex::encode(proof)}),
-    )
-    .await
-    {
+    if let Err(e) = write_json_line(&mut wr, &auth_frame).await {
         return (StatusCode::BAD_GATEWAY, Json(json!({"detail": e})));
     }
 
@@ -1177,29 +1292,53 @@ pub async fn post_pair_join(
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"detail": e}))),
     };
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let msg = resp
+        let err = resp
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("Pairing code rejected by host.");
+        if err == "pin_exhausted" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(
+                    json!({"detail": "pin_exhausted: Too many invalid attempts; host locked and closed this pairing session."}),
+                ),
+            );
+        }
+        if err == "unsupported_pairing_protocol" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    json!({"detail": "unsupported_pairing_protocol: Peer is running an older incompatible pairing protocol; update the peer node before pairing."}),
+                ),
+            );
+        }
+        let msg = resp.get("detail").and_then(|v| v.as_str()).unwrap_or(err);
         return (StatusCode::UNAUTHORIZED, Json(json!({"detail": msg})));
     }
 
-    // Verify mutual host proof before decrypting
-    let host_proof_bytes = resp
-        .get("host_proof")
+    let resp_proto = resp.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+    let resp_ver = resp.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+    let resp_sid = resp
+        .get("session_id")
         .and_then(|v| v.as_str())
-        .and_then(|s| hex::decode(s).ok())
-        .unwrap_or_default();
-    let expected_host_proof = compute_host_proof(&keys.auth_key, &host_nonce, &client_nonce);
-    if !ct_eq(&expected_host_proof, &host_proof_bytes) {
+        .unwrap_or("");
+    if resp_proto != PAIR_PROTOCOL_V2
+        || resp_ver != u64::from(PAIR_PROTOCOL_VERSION)
+        || resp_sid != session_id
+    {
         return (
             StatusCode::BAD_GATEWAY,
-            Json(json!({"detail": "Mutual host authentication failed. Aborted secret sync."})),
+            Json(json!({"detail": "Invalid PAIR_FINISH envelope from host."})),
         );
     }
 
-    let iv = resp
-        .get("iv")
+    let confirm_host = resp
+        .get("confirm_host")
+        .and_then(|v| v.as_str())
+        .and_then(|s| hex::decode(s).ok())
+        .unwrap_or_default();
+    let nonce = resp
+        .get("nonce")
         .and_then(|v| v.as_str())
         .and_then(|s| hex::decode(s).ok())
         .unwrap_or_default();
@@ -1208,15 +1347,17 @@ pub async fn post_pair_join(
         .and_then(|v| v.as_str())
         .and_then(|s| hex::decode(s).ok())
         .unwrap_or_default();
-    let tag = resp
-        .get("tag")
-        .and_then(|v| v.as_str())
-        .and_then(|s| hex::decode(s).ok())
-        .unwrap_or_default();
 
-    let plaintext = match verify_and_decrypt(&keys.enc_key, &keys.mac_key, &iv, &ct, &tag) {
+    let plaintext = match joiner_session.verify_and_decrypt(&confirm_host, &nonce, &ct) {
         Ok(p) => p,
-        Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"detail": e}))),
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(
+                    json!({"detail": format!("Mutual host authentication or decryption failed: {}", e)}),
+                ),
+            )
+        }
     };
     let Ok(payload_json) = serde_json::from_slice::<Value>(&plaintext) else {
         return (
@@ -1244,33 +1385,33 @@ pub async fn post_pair_join(
     }
 
     let fp = secret_fingerprint(new_secret);
-    let host_name = challenge
+    let host_name = init_msg
         .get("node_name")
         .and_then(|v| v.as_str())
         .unwrap_or(&host)
         .to_string();
-    let host_gpu = challenge
+    let host_gpu = init_msg
         .get("gpu")
         .and_then(|v| v.as_str())
         .unwrap_or("GPU / CPU")
         .to_string();
-    let host_wifi = challenge
+    let host_wifi = init_msg
         .get("wifi_ip")
         .and_then(|v| v.as_str())
         .unwrap_or(&host)
         .to_string();
-    let host_ts = challenge
+    let host_ts = init_msg
         .get("tailscale_ip")
         .and_then(|v| v.as_str())
         .unwrap_or("Not Connected")
         .to_string();
-    let host_worker_ep = challenge
+    let host_worker_ep = init_msg
         .get("worker_endpoint")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty() && !s.starts_with("127.0.0.1"))
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("{}:50052", host));
-    let host_models: Vec<String> = challenge
+    let host_models: Vec<String> = init_msg
         .get("models")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -1300,6 +1441,8 @@ pub async fn post_pair_join(
         StatusCode::OK,
         Json(json!({
             "status": "paired",
+            "protocol": PAIR_PROTOCOL_V2,
+            "protocol_version": PAIR_PROTOCOL_VERSION,
             "paired_with": host_name,
             "cluster_fingerprint": fp,
             "pair_status": build_pair_status_payload(&state)
@@ -1324,10 +1467,13 @@ pub async fn get_pair_discover() -> impl IntoResponse {
                     if let Some(peers) = v.get("Peer").and_then(|p| p.as_object()) {
                         for peer in peers.values() {
                             if peer.get("Online").and_then(|o| o.as_bool()) == Some(true) {
-                                if let Some(ips) = peer.get("TailscaleIPs").and_then(|i| i.as_array()) {
+                                if let Some(ips) =
+                                    peer.get("TailscaleIPs").and_then(|i| i.as_array())
+                                {
                                     for ip in ips.iter().filter_map(|x| x.as_str()) {
                                         if ip.contains('.') && ip != my_ts {
-                                            candidates.insert(ip.to_string(), "Tailscale".to_string());
+                                            candidates
+                                                .insert(ip.to_string(), "Tailscale".to_string());
                                         }
                                     }
                                 }
@@ -1350,7 +1496,9 @@ pub async fn get_pair_discover() -> impl IntoResponse {
                             && !ip_tok.starts_with("224.")
                             && !ip_tok.starts_with("239.")
                         {
-                            candidates.entry(ip_tok.to_string()).or_insert_with(|| "Wi-Fi LAN".to_string());
+                            candidates
+                                .entry(ip_tok.to_string())
+                                .or_insert_with(|| "Wi-Fi LAN".to_string());
                         }
                     }
                 }
@@ -1368,13 +1516,13 @@ pub async fn get_pair_discover() -> impl IntoResponse {
             else {
                 return None;
             };
-            let (rd, mut wr) = stream.split();
+            let (rd, _wr) = stream.split();
             let mut reader = BufReader::new(rd);
-            if write_json_line(&mut wr, &json!({"op": "probe"})).await.is_err() {
-                return None;
-            }
             let info = read_bounded_json_line(&mut reader).await.ok()?;
-            if info.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            if info.get("ok").and_then(|v| v.as_bool()) != Some(true)
+                || info.get("protocol").and_then(|v| v.as_str()) != Some(PAIR_PROTOCOL_V2)
+                || info.get("version").and_then(|v| v.as_u64()) != Some(u64::from(PAIR_PROTOCOL_VERSION))
+            {
                 return None;
             }
             Some(json!({
@@ -1384,7 +1532,9 @@ pub async fn get_pair_discover() -> impl IntoResponse {
                 "node_name": info.get("node_name").and_then(|v| v.as_str()).unwrap_or("AeroMesh-Host"),
                 "gpu": info.get("gpu").and_then(|v| v.as_str()).unwrap_or("GPU / CPU"),
                 "expires_in": info.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(0),
-                "cluster_fingerprint": info.get("cluster_fingerprint").and_then(|v| v.as_str()).unwrap_or("")
+                "cluster_fingerprint": info.get("cluster_fingerprint").and_then(|v| v.as_str()).unwrap_or(""),
+                "protocol_version": PAIR_PROTOCOL_VERSION,
+                "transport_scope": info.get("transport_scope").and_then(|v| v.as_str()).unwrap_or("lan")
             }))
         }));
     }
@@ -1419,7 +1569,9 @@ pub async fn post_pair_rotate_secret(State(state): State<PairingState>) -> impl 
     if let Err(e) = aeromesh_core::upsert_env_var("AEROMESH_WORKER_SECRET", &new_secret) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"status": "failed", "detail": format!("Failed to rotate cluster secret: {}", e)})),
+            Json(
+                json!({"status": "failed", "detail": format!("Failed to rotate cluster secret: {}", e)}),
+            ),
         );
     }
     let _ = aeromesh_core::upsert_env_var("AEROMESH_KEY_EPOCH", &new_epoch.to_string());
@@ -1556,6 +1708,105 @@ mod tests {
         let ok_val: Value = serde_json::from_slice(&ok_bytes).unwrap();
         assert_eq!(ok_val["status"], "completed");
         assert_eq!(ok_val["managed_workers"][0]["revoked_sessions"], 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_pairing_v2_rejects_v1_downgrade_and_locks_out_on_bad_pin() {
+        let tmp = std::env::temp_dir().join(format!("aeromesh_pair_v2_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::env::set_var("AEROMESH_DATA_DIR", &tmp);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let session = ActivePairSession {
+            pin: "482915".to_string(),
+            port,
+            bind_host: "127.0.0.1".to_string(),
+            transport_scope: "loopback".to_string(),
+            expires_at: now_unix_secs() + PAIR_SESSION_TTL_SECS,
+            failed_attempts: Arc::new(AtomicU32::new(0)),
+            paired_count: Arc::new(AtomicU32::new(0)),
+            active: Arc::new(AtomicBool::new(true)),
+            pin_exhausted: Arc::new(AtomicBool::new(false)),
+            attempt_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+        };
+        let last_ex = Arc::new(AtomicBool::new(false));
+        let sess_accept = session.clone();
+        let ex_accept = last_ex.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((sock, addr)) = res else { break };
+                        let sr = sess_accept.clone();
+                        let er = ex_accept.clone();
+                        tokio::spawn(async move {
+                            handle_pair_client(sock, addr, sr, 1, er).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        // 1. Legacy v1 client frame must be rejected cleanly.
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (rd, mut wr) = stream.split();
+            let mut reader = BufReader::new(rd);
+            let init = read_bounded_json_line(&mut reader).await.unwrap();
+            assert_eq!(init["protocol"], PAIR_PROTOCOL_V2);
+            assert_eq!(init["version"], PAIR_PROTOCOL_VERSION);
+            write_json_line(
+                &mut wr,
+                &json!({"op": "hello", "protocol": "aeromesh-pair-v1"}),
+            )
+            .await
+            .unwrap();
+            let err_resp = read_bounded_json_line(&mut reader).await.unwrap();
+            assert_eq!(err_resp["ok"], false);
+            assert_eq!(err_resp["error"], "unsupported_pairing_protocol");
+        }
+
+        // 2. Wrong-PIN attempts lock out at PAIR_MAX_FAILED_ATTEMPTS with pin_exhausted.
+        for i in 0..PAIR_MAX_FAILED_ATTEMPTS {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (rd, mut wr) = stream.split();
+            let mut reader = BufReader::new(rd);
+            let init = read_bounded_json_line(&mut reader).await.unwrap();
+            let sid = init["session_id"].as_str().unwrap();
+            let hid = init["host_id"].as_str().unwrap();
+            let pb = hex::decode(init["pB"].as_str().unwrap()).unwrap();
+
+            let mut js = Spake2JoinerSession::new("test-joiner", "000000").unwrap();
+            let j_out = js.start(hid, sid, &pb).unwrap();
+            write_json_line(
+                &mut wr,
+                &json!({
+                    "op": "PAIR_AUTH",
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "session_id": sid,
+                    "joiner_id": "test-joiner",
+                    "pA": hex::encode(j_out.pa),
+                    "confirm_joiner": hex::encode(j_out.confirm_joiner),
+                }),
+            )
+            .await
+            .unwrap();
+            let resp = read_bounded_json_line(&mut reader).await.unwrap();
+            assert_eq!(resp["ok"], false);
+            if i + 1 == PAIR_MAX_FAILED_ATTEMPTS {
+                assert_eq!(resp["error"], "pin_exhausted");
+            } else {
+                assert_eq!(resp["error"], "invalid_pin");
+            }
+        }
+        assert!(session.pin_exhausted.load(Ordering::Relaxed));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

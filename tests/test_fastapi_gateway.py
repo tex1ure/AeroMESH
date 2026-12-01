@@ -661,15 +661,17 @@ def test_pairing_rotation_managed_worker_stale_secret(client, monkeypatch, tmp_p
                 self.send_response(404)
                 self.end_headers()
                 return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b"{}"
             tok = self.headers.get("X-AeroMesh-Supervisor-Token", "")
             if tok != sup_token:
                 worker_state["bad_auth_attempts"] += 1
                 self.send_response(401)
+                self.send_header("Content-Length", "33")
                 self.end_headers()
                 self.wfile.write(b'{"ok":false,"error":"unauthorized"}')
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            body = json.loads(raw_body.decode("utf-8"))
             worker_state["secret"] = body["new_secret"]
             worker_state["epoch"] += 1
             revoked = len(worker_state["open_sockets"])
@@ -844,3 +846,201 @@ def test_rotation_fail_closed_fallback_respawns_or_fails_on_unresponsive_worker(
     assert d2["status"] == "failed"
     assert d2["managed_workers"][0]["method"] == "failed_revocation"
     assert d2["managed_workers"][0]["verified"] is False
+
+
+def test_cluster_pair_v2_end_to_end_freshness_and_single_use(monkeypatch, tmp_path):
+    """SPAKE2 v2 pairs host<->joiner, uses fresh ephemeral pB per connection, and closes on 1st use."""
+    import asyncio
+    import json as _json
+    import socket
+
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", "c" * 64)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_tailscale_ip", lambda: "Not Connected")
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "127.0.0.1")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=free_port)
+        try:
+            assert st["protocol_version"] == 2
+            assert st["transport_scope"] == "loopback"
+            sess = st["session"]
+            assert sess["active"] is True
+            assert 1 <= sess["expires_in"] <= 180
+            port = sess["port"]
+            pin = sess["pin"]
+
+            # Probe ephemeral pB freshness across two connections with the same active PIN
+            pbs = []
+            for _ in range(2):
+                rd, wr = await asyncio.open_connection("127.0.0.1", port)
+                line = await rd.readline()
+                init_obj = _json.loads(line.decode("utf-8"))
+                assert init_obj["protocol"] == "aeromesh-pair-v2"
+                assert init_obj["version"] == 2
+                pbs.append(init_obj["pB"])
+                wr.close()
+                await wr.wait_closed()
+            assert pbs[0] != pbs[1], "Ephemeral SPAKE2 pB must differ across sockets"
+
+            # Complete valid join
+            res = await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{port}", pin_raw=pin)
+            assert res["status"] == "paired"
+            assert res["protocol_version"] == 2
+            await asyncio.sleep(0.05)
+
+            # Single-use consumption: host session closed automatically; second join must fail
+            assert mgr.is_active() is False
+            try:
+                await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{port}", pin_raw=pin)
+                assert False, "Second pairing attempt should fail after single-use close"
+            except (RuntimeError, ValueError, PermissionError):
+                pass
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_cluster_pair_v2_rejects_v1_downgrade_both_directions(monkeypatch, tmp_path):
+    """Host rejects v1 hello with unsupported_pairing_protocol; joiner rejects v1 host banner."""
+    import asyncio
+    import json as _json
+    import socket
+
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", "d" * 64)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    async def _run():
+        # 1. Legacy v1 client -> v2 host
+        mgr = gateway_app.ClusterPairingManager()
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=free_port)
+        port = st["session"]["port"]
+        try:
+            rd, wr = await asyncio.open_connection("127.0.0.1", port)
+            init_line = await rd.readline()
+            assert _json.loads(init_line)["version"] == 2
+            wr.write((_json.dumps({"op": "hello", "protocol": "aeromesh-pair-v1"}) + "\n").encode())
+            await wr.drain()
+            err = _json.loads((await rd.readline()).decode("utf-8"))
+            assert err["ok"] is False
+            assert err["error"] == "unsupported_pairing_protocol"
+            wr.close()
+            await wr.wait_closed()
+        finally:
+            await mgr.stop()
+
+        # 2. Fake v1 host banner -> v2 joiner
+        async def fake_v1_host(rd, wr):
+            wr.write((_json.dumps({"ok": True, "protocol": "aeromesh-pair-v1", "version": 1}) + "\n").encode())
+            await wr.drain()
+            wr.close()
+            await wr.wait_closed()
+
+        srv = await asyncio.start_server(fake_v1_host, "127.0.0.1", 0)
+        srv_port = srv.sockets[0].getsockname()[1]
+        try:
+            try:
+                await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{srv_port}", pin_raw="482915")
+                assert False, "Joiner must reject legacy v1 host"
+            except ValueError as exc:
+                assert "unsupported_pairing_protocol" in str(exc)
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_cluster_pair_v2_concurrent_bruteforce_lockout(monkeypatch, tmp_path):
+    """Concurrent wrong-PIN sockets cannot bypass PAIR_MAX_FAILED_ATTEMPTS and trigger pin_exhausted."""
+    import asyncio
+    import json as _json
+    import socket
+    import pairing_pake as pp
+
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", "e" * 64)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=free_port)
+        port = st["session"]["port"]
+        true_pin = st["session"]["pin"]
+        wrong_pin = "999999" if true_pin != "999999" else "000000"
+
+        async def bad_attempt(idx: int):
+            try:
+                rd, wr = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                return "closed"
+            try:
+                raw = await rd.readline()
+                if not raw:
+                    return "closed"
+                init = _json.loads(raw.decode("utf-8"))
+                if not init.get("ok"):
+                    return init.get("error", "closed")
+                js = pp.Spake2JoinerSession(f"attacker-{idx}", wrong_pin)
+                pa, cj = js.start(init["host_id"], init["session_id"], bytes.fromhex(init["pB"]))
+                wr.write(
+                    (_json.dumps({
+                        "op": "PAIR_AUTH",
+                        "protocol": "aeromesh-pair-v2",
+                        "version": 2,
+                        "session_id": init["session_id"],
+                        "joiner_id": f"attacker-{idx}",
+                        "pA": pa.hex(),
+                        "confirm_joiner": cj.hex(),
+                    }) + "\n").encode("utf-8")
+                )
+                await wr.drain()
+                resp = _json.loads((await rd.readline()).decode("utf-8"))
+                assert resp["ok"] is False
+                return resp.get("error", "")
+            finally:
+                wr.close()
+                await wr.wait_closed()
+
+        try:
+            outcomes = await asyncio.gather(*(bad_attempt(i) for i in range(10)))
+            assert mgr.failed_attempts <= gateway_app.PAIR_MAX_FAILED_ATTEMPTS
+            assert mgr.pin_exhausted is True
+            assert mgr.is_active() is False
+            assert "pin_exhausted" in outcomes
+            # Even valid PIN must fail after lockout
+            try:
+                await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{port}", pin_raw=true_pin)
+                assert False, "Valid PIN must not succeed after pin_exhausted lockout"
+            except (RuntimeError, PermissionError, ValueError):
+                pass
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_cluster_pair_overlay_only_bind_policy(client, monkeypatch):
+    """AEROMESH_PAIRING_BIND_OVERLAY_ONLY=1 fails closed without Tailscale and reports tailscale scope when active."""
+    monkeypatch.setenv("AEROMESH_PAIRING_BIND_OVERLAY_ONLY", "1")
+    monkeypatch.setattr(gateway_app, "get_tailscale_ip", lambda: "Not Connected")
+    r_fail = client.post("/api/cluster/pair/start")
+    assert r_fail.status_code == 500
+    assert "AEROMESH_PAIRING_BIND_OVERLAY_ONLY" in r_fail.json()["detail"]
+
+    bind, scope = gateway_app._resolve_pair_bind_host("0.0.0.0", ts_ip="100.64.12.34")
+    assert bind == "100.64.12.34"
+    assert scope == "tailscale"

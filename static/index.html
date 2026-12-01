@@ -602,6 +602,8 @@
               <code id="cp-key-fingerprint" class="cp-key-code">Checking...</code>
               <span class="mh-dot">&middot;</span>
               <span id="cp-local-ips">Loading local endpoints...</span>
+              <span class="mh-dot">&middot;</span>
+              <code id="cp-transport-badge" class="cp-key-code">v2</code>
             </div>
           </div>
           <div class="mh-header-actions">
@@ -637,11 +639,11 @@
               <div class="cp-info-list">
                 <div class="cp-info-item">
                   <i data-lucide="shield-check" style="width: 15px; height: 15px; color: var(--accent-green);"></i>
-                  <span>End-to-end encrypted transfer (PBKDF2 + Encrypt-then-MAC) — never sent in plaintext.</span>
+                  <span>Offline-resistant SPAKE2-P256 PAKE + ChaCha20-Poly1305 AEAD — passive captures cannot brute-force your PIN.</span>
                 </div>
                 <div class="cp-info-item">
                   <i data-lucide="timer" style="width: 15px; height: 15px; color: var(--accent-blue);"></i>
-                  <span>Opens TCP port 50053 temporarily for 5 minutes and auto-locks after 5 wrong guesses.</span>
+                  <span>Opens TCP port 50053 temporarily for 3 minutes (single-use) and locks out after 5 wrong guesses.</span>
                 </div>
                 <div class="cp-info-item">
                   <i data-lucide="cpu" style="width: 15px; height: 15px; color: var(--text-muted);"></i>
@@ -660,7 +662,7 @@
                 <div class="cp-pin-label">6-DIGIT PAIRING CODE</div>
                 <div id="cp-pin-display" class="cp-pin-digits">--- ---</div>
                 <div class="cp-pin-meta">
-                  <span id="cp-countdown">05:00 remaining</span>
+                  <span id="cp-countdown">03:00 remaining</span>
                   <span>&middot;</span>
                   <span id="cp-paired-counter">0 nodes paired</span>
                   <span>&middot;</span>

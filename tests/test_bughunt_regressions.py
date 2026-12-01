@@ -467,5 +467,162 @@ Write-Output "POWERSHELL_STOCK_RPC_POLICY_OK"
         self.assertIn("POWERSHELL_STOCK_RPC_POLICY_OK", res.stdout)
 
 
+class Lead5PairingPakeRegressionTests(unittest.TestCase):
+    def test_rfc9382_kat_and_shared_golden_vector(self):
+        from pathlib import Path
+        import hashlib
+        import pairing_pake as pp
+
+        fixture_path = Path(REPO_ROOT) / "tests" / "fixtures" / "pairing_pake_vectors.json"
+        self.assertTrue(fixture_path.is_file(), f"Missing fixture: {fixture_path}")
+        doc = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+        # 1. RFC 9382 Appendix B P256-SHA256-HKDF-HMAC KAT
+        rfc = doc["rfc9382_p256"]
+        w = int(rfc["w_hex"], 16)
+        x = int(rfc["x_hex"], 16)
+        y = int(rfc["y_hex"], 16)
+        p_a = pp.encode_uncompressed_point(
+            pp._point_add(pp._scalar_mul(x, pp.P256_G), pp._scalar_mul(w, pp.P256_M))
+        )
+        p_b = pp.encode_uncompressed_point(
+            pp._point_add(pp._scalar_mul(y, pp.P256_G), pp._scalar_mul(w, pp.P256_N_BLIND))
+        )
+        self.assertEqual(p_a.hex(), rfc["pa_hex"])
+        self.assertEqual(p_b.hex(), rfc["pb_hex"])
+
+        unblinded = pp._point_add(
+            pp.validate_uncompressed_point(p_b),
+            pp._point_neg(pp._scalar_mul(w, pp.P256_N_BLIND)),
+        )
+        k_bytes = pp.encode_uncompressed_point(pp._scalar_mul(x, unblinded))
+        self.assertEqual(k_bytes.hex(), rfc["k_hex"])
+
+        tt = pp.build_spake2_transcript(
+            rfc["id_a"].encode("utf-8"),
+            rfc["id_b"].encode("utf-8"),
+            p_a,
+            p_b,
+            k_bytes,
+            bytes.fromhex(rfc["w_hex"]),
+        )
+        self.assertEqual(hashlib.sha256(tt).hexdigest(), rfc["tt_sha256_hex"])
+        keys = pp.derive_rfc9382_confirmation(tt)
+        self.assertEqual(keys["ke"].hex(), rfc["ke_hex"])
+        self.assertEqual(keys["ka"].hex(), rfc["ka_hex"])
+        self.assertEqual(keys["kc_a"].hex(), rfc["kc_a_hex"])
+        self.assertEqual(keys["kc_b"].hex(), rfc["kc_b_hex"])
+        self.assertEqual(keys["confirm_a"].hex(), rfc["confirm_a_hex"])
+        self.assertEqual(keys["confirm_b"].hex(), rfc["confirm_b_hex"])
+
+        # 2. Deterministic AeroMESH v2 golden vector (matches pairing_pake.rs KAT)
+        g = doc["aeromesh_pair_v2_golden"]
+        w_pin = pp.pin_to_scalar(g["pin"])
+        self.assertEqual(w_pin.to_bytes(32, "big").hex(), g["w_scalar_hex"])
+        host = pp.Spake2HostSession(
+            g["host_id"], g["session_id"], w_scalar=w_pin, y_scalar=int(g["y_scalar_hex"], 16)
+        )
+        joiner = pp.Spake2JoinerSession(
+            g["joiner_id"], w_scalar=w_pin, x_scalar=int(g["x_scalar_hex"], 16)
+        )
+        pb_wire = host.public_message_bytes()
+        self.assertEqual(pb_wire.hex(), g["pb_hex"])
+        pa_wire, confirm_j = joiner.start(g["host_id"], g["session_id"], pb_wire)
+        self.assertEqual(pa_wire.hex(), g["pa_hex"])
+        self.assertEqual(confirm_j.hex(), g["confirm_joiner_hex"])
+        confirm_h, used_nonce, ct = host.finish_and_seal(
+            g["joiner_id"],
+            pa_wire,
+            confirm_j,
+            g["payload_utf8"].encode("utf-8"),
+            nonce=bytes.fromhex(g["nonce_hex"]),
+        )
+        self.assertEqual(confirm_h.hex(), g["confirm_host_hex"])
+        self.assertEqual(ct.hex(), g["ciphertext_hex"])
+        self.assertEqual(
+            joiner.verify_and_decrypt(confirm_h, used_nonce, ct).decode("utf-8"),
+            g["payload_utf8"],
+        )
+
+    def test_offline_verifier_resistance_and_tamper_detection(self):
+        import pairing_pake as pp
+
+        # Capture a full legitimate wire trace without saving ephemeral scalars x or y.
+        pin = "482915"
+        host_id = "host-pc"
+        joiner_id = "joiner-pc"
+        session_id = "feedfacecafebeef"
+        secret_msg = b'{"worker_secret":"supersecretclusterkey0123456789"}'
+
+        host = pp.Spake2HostSession(host_id, session_id, pin)
+        joiner = pp.Spake2JoinerSession(joiner_id, pin)
+        pb = host.public_message_bytes()
+        pa, confirm_joiner = joiner.start(host_id, session_id, pb)
+        confirm_host, nonce, ct = host.finish_and_seal(joiner_id, pa, confirm_joiner, secret_msg)
+        self.assertEqual(joiner.verify_and_decrypt(confirm_host, nonce, ct), secret_msg)
+
+        # Offline attacker model: attacker knows (host_id, joiner_id, session_id, pb, pa,
+        # confirm_joiner, confirm_host, nonce, ct) and guesses candidate PINs (even the TRUE pin!)
+        # without knowing ephemeral x or y. Using pA or pB alone cannot yield K = x*y*G.
+        for candidate_pin in ("000000", "123456", pin):
+            w_cand = pp.pin_to_scalar(candidate_pin)
+            # Best an offline attacker can construct from public points without x or y
+            pseudo_k = pp._point_add(
+                pp.validate_uncompressed_point(pa),
+                pp._point_neg(pp._scalar_mul(w_cand, pp.P256_M)),
+            )
+            tt_guess = pp.build_spake2_transcript(
+                joiner_id.encode("utf-8"),
+                host_id.encode("utf-8"),
+                pa,
+                pb,
+                pp.encode_uncompressed_point(pseudo_k),
+                w_cand.to_bytes(32, "big"),
+            )
+            mat_guess = pp._derive_session_material(tt_guess, session_id.encode("utf-8"))
+            self.assertNotEqual(mat_guess["confirm_joiner"], confirm_joiner)
+            self.assertNotEqual(mat_guess["confirm_host"], confirm_host)
+            with self.assertRaises(pp.PakeError):
+                pp.chacha20_poly1305_open(mat_guess["payload_aead_key"], nonce, mat_guess["aad"], ct)
+
+        # Point validation and tampering checks
+        self.assertRaises(pp.PakeError, pp.validate_uncompressed_point, b"\x04" + b"\x00" * 64)
+        bad_g = bytearray(pp.encode_uncompressed_point(pp.P256_G))
+        bad_g[-1] ^= 0x01
+        self.assertRaises(pp.PakeError, pp.validate_uncompressed_point, bytes(bad_g))
+
+        # Bit-flip confirm_host BEFORE decryption triggers host_auth_failed
+        h2 = pp.Spake2HostSession(host_id, session_id, pin)
+        j2 = pp.Spake2JoinerSession(joiner_id, pin)
+        pa2, cj2 = j2.start(host_id, session_id, h2.public_message_bytes())
+        ch2, n2, ct2 = h2.finish_and_seal(joiner_id, pa2, cj2, secret_msg)
+        flipped_ch = bytes([ch2[0] ^ 0x80]) + ch2[1:]
+        with self.assertRaises(pp.PakeError) as ctx:
+            j2.verify_and_decrypt(flipped_ch, n2, ct2)
+        self.assertEqual(ctx.exception.code, "host_auth_failed")
+
+        # Ephemeral freshness: two sessions with same PIN must yield different pB
+        h_a = pp.Spake2HostSession(host_id, "s1", pin)
+        h_b = pp.Spake2HostSession(host_id, "s1", pin)
+        self.assertNotEqual(h_a.public_message_bytes(), h_b.public_message_bytes())
+
+    def test_rust_and_python_legacy_v1_kdf_removed(self):
+        from pathlib import Path
+        root = Path(REPO_ROOT)
+        app_src = (root / "app.py").read_text(encoding="utf-8")
+        pairing_rs_src = (root / "crates" / "aeromesh-cli" / "src" / "pairing.rs").read_text(encoding="utf-8")
+        pake_rs_src = (root / "crates" / "aeromesh-core" / "src" / "pairing_pake.rs").read_text(encoding="utf-8")
+
+        self.assertNotIn("_derive_pair_session_keys", app_src)
+        self.assertNotIn("aeromesh-pair-v1-enc", app_src)
+        self.assertNotIn("aeromesh-pair-v1-enc", pairing_rs_src)
+        self.assertIn("Spake2HostSession", pairing_rs_src)
+        self.assertIn("Spake2JoinerSession", pairing_rs_src)
+        self.assertIn("validate_uncompressed_point", pake_rs_src)
+        self.assertIn("ConstantTimeEq", pake_rs_src)
+        self.assertIn("Zeroize", pake_rs_src)
+        self.assertIn("aeromesh-pairing-v2-payload-aead", pake_rs_src)
+
+
 if __name__ == "__main__":
     unittest.main()

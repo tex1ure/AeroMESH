@@ -48,6 +48,7 @@
 
     dom.keyFingerprint = document.getElementById('cp-key-fingerprint');
     dom.localIps = document.getElementById('cp-local-ips');
+    dom.transportBadge = document.getElementById('cp-transport-badge');
     dom.rotateBtn = document.getElementById('cp-rotate-btn');
     dom.refreshBtn = document.getElementById('cp-refresh-btn');
     dom.feedback = document.getElementById('cp-feedback');
@@ -175,9 +176,20 @@
 
     const sess = st.session;
     const isActive = !!(sess && sess.active);
+    const scope = (sess && sess.transport_scope) || st.transport_scope || 'lan';
+    const scopeLabel = scope === 'tailscale' ? 'Tailscale' : (scope === 'loopback' ? 'Loopback' : 'LAN');
+    if (dom.transportBadge) {
+      dom.transportBadge.textContent = `PAKE v${st.protocol_version || 2} · ${scopeLabel}${st.overlay_only ? ' (Overlay Only)' : ''}`;
+    }
 
     if (dom.hostStatusLabel) {
-      dom.hostStatusLabel.textContent = isActive ? `Listening on :${sess.port}` : 'Idle';
+      if (isActive) {
+        dom.hostStatusLabel.textContent = `Listening on :${sess.port} (${scopeLabel})`;
+      } else if (st.pin_exhausted) {
+        dom.hostStatusLabel.textContent = 'Locked (5/5 failed)';
+      } else {
+        dom.hostStatusLabel.textContent = 'Idle';
+      }
       dom.hostStatusLabel.className = isActive ? 'cp-status-text active' : 'cp-status-text';
     }
     if (dom.hostIdle) dom.hostIdle.style.display = isActive ? 'none' : 'flex';
@@ -575,7 +587,7 @@
       if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
       state.status = data.pair_status || state.status;
       renderStatus();
-      showFeedback('Pairing session live on TCP 50053 for 5 minutes. Share the 6-digit code or invite token with your second PC.', 'success');
+      showFeedback('Pairing session live on TCP 50053 for 3 minutes (single-use SPAKE2 v2). Share the 6-digit code or invite token with your second PC.', 'success');
     } catch (err) {
       showFeedback(`Could not start pairing session: ${err.message || err}`, 'error');
     } finally {
@@ -651,7 +663,14 @@
         'success'
       );
     } catch (err) {
-      showFeedback(err.message || 'Pairing failed.', 'error');
+      const msg = String(err && err.message ? err.message : err);
+      if (msg.includes('unsupported_pairing_protocol')) {
+        showFeedback('Peer is running an older incompatible pairing protocol; update the peer node before pairing.', 'error');
+      } else if (msg.includes('pin_exhausted')) {
+        showFeedback('Too many invalid attempts — host locked out the pairing PIN. Start a new pairing session on the host PC.', 'error');
+      } else {
+        showFeedback(msg || 'Pairing failed.', 'error');
+      }
     } finally {
       state.joining = false;
       if (dom.joinSubmitBtn) {

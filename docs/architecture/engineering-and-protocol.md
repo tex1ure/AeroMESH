@@ -138,3 +138,13 @@ Returned directly from the terminal stage to the Coordinator in 1 hop.
 Before streaming activations:
 1. Coordinator sends `HandshakeRequest` (`b"AHSK"`) with model architecture, total layers, hidden dim, and a SHA-256 auth token derived from `AEROMESH_WORKER_SECRET`.
 2. Worker validates the token in constant time (`constant_time_eq_32`), verifies its local GGUF slice matches the requested layer range, and replies with `HandshakeResponse` (`b"AHSR"`).
+
+---
+
+## 7. Cluster Pairing Protocol (`aeromesh-pair-v2`, TCP `:50053`)
+
+Before nodes share `AEROMESH_WORKER_SECRET`, initial secret exchange runs over `aeromesh-pair-v2` (`crates/aeromesh-core/src/pairing_pake.rs` & `pairing_pake.py`), implementing **RFC 9382 `SPAKE2-P256-SHA256-HKDF-HMAC`** + **RFC 8439 ChaCha20-Poly1305 AEAD**:
+
+1. **Per-connection ephemeral blinding (`PAIR_INIT`)**: On TCP connect, the host generates a fresh `session_id` and single-use ephemeral scalar $y \in [1, n-1]$, outputting $p_B = y \cdot G + w \cdot N$ (`version: 2`, `protocol: "aeromesh-pair-v2"`).
+2. **Joiner key derivation & confirmation (`PAIR_AUTH`)**: The joiner rejects any non-v2 host (`unsupported_pairing_protocol`), validates $p_B$ (on-curve, non-infinity, NIST P-256 cofactor 1), generates ephemeral $x \in [1, n-1]$, sends $p_A = x \cdot G + w \cdot M$ and `confirm_joiner = HMAC-SHA256(HKDF("aeromesh-pairing-v2-confirm-joiner"), TT_hash)`.
+3. **Host verification, lockout & AEAD sealing (`PAIR_FINISH`)**: Under an attempt lock enforcing a 5-guess cap (`pin_exhausted`), 180s TTL, and single-use session consumption, the host verifies `confirm_joiner` in constant time before emitting `confirm_host` and sealing `AEROMESH_WORKER_SECRET` with ChaCha20-Poly1305 bound to `TT_hash` and `session_id`.

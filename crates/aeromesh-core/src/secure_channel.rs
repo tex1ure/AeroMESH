@@ -595,9 +595,8 @@ impl SecureTcpChannel {
         let default_secret = resolve_worker_secret()?;
         let local_id = resolve_local_peer_id(default_role);
         let allowed_ids = resolve_allowed_peer_ids();
-        let scoped = parse_scoped_peer_secrets(
-            &std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default(),
-        );
+        let scoped =
+            parse_scoped_peer_secrets(&std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default());
         Self::connect_with_config(stream, &default_secret, &local_id, &allowed_ids, &scoped).await
     }
 
@@ -764,9 +763,8 @@ impl SecureTcpChannel {
         let default_secret = resolve_worker_secret()?;
         let local_id = resolve_local_peer_id("worker");
         let allowed_ids = resolve_allowed_peer_ids();
-        let scoped = parse_scoped_peer_secrets(
-            &std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default(),
-        );
+        let scoped =
+            parse_scoped_peer_secrets(&std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default());
         Self::accept_with_config(stream, &default_secret, &local_id, &allowed_ids, &scoped).await
     }
 
@@ -929,7 +927,11 @@ impl SecureTcpChannel {
             &mut self.write_buf[cipher_start..cipher_end],
         );
 
-        let tag = compute_record_tag(&self.send_mac, seq, &self.write_buf[cipher_start..cipher_end]);
+        let tag = compute_record_tag(
+            &self.send_mac,
+            seq,
+            &self.write_buf[cipher_start..cipher_end],
+        );
         self.write_buf.extend_from_slice(&tag);
 
         self.stream.write_all(&self.write_buf).await?;
@@ -1187,10 +1189,15 @@ mod tests {
         let sec_w = secret.to_string();
         let worker_task = tokio::spawn(async move {
             let (sock, _) = worker_listener.accept().await.unwrap();
-            let mut ch =
-                SecureTcpChannel::accept_with_config(sock, &sec_w, "worker-1", &[], &HashMap::new())
-                    .await
-                    .unwrap();
+            let mut ch = SecureTcpChannel::accept_with_config(
+                sock,
+                &sec_w,
+                "worker-1",
+                &[],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
             let req = ch.read_handshake_request().await.unwrap();
             assert!(constant_time_eq(&req.auth_token, &ch.req_binding_token()));
             assert!(!constant_time_eq(&req.auth_token, &static_digest));
@@ -1240,7 +1247,10 @@ mod tests {
         cli.write_handshake_request(&req).await.unwrap();
         let resp = cli.read_handshake_response().await.unwrap();
         assert!(resp.accepted);
-        assert!(constant_time_eq(&resp.auth_token, &cli.resp_binding_token()));
+        assert!(constant_time_eq(
+            &resp.auth_token,
+            &cli.resp_binding_token()
+        ));
         assert!(!constant_time_eq(&resp.auth_token, &static_digest));
 
         let data = vec![1.25f32; 64];
@@ -1271,7 +1281,9 @@ mod tests {
         // Static SHA-256 digest and plaintext secrets/payloads must NEVER appear on the wire.
         assert!(!wire_c2w.windows(32).any(|w| w == static_digest));
         assert!(!wire_w2c.windows(32).any(|w| w == static_digest));
-        assert!(!wire_c2w.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        assert!(!wire_c2w
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()));
         assert!(!wire_c2w.windows(4).any(|w| w == b"AHSK"));
         assert!(!wire_c2w.windows(4).any(|w| w == b"AERO"));
         assert!(!wire_c2w
@@ -1324,17 +1336,27 @@ mod tests {
         let sec_w = secret.to_string();
         let w_task1 = tokio::spawn(async move {
             let (sock, _) = worker_listener.accept().await.unwrap();
-            let mut ch =
-                SecureTcpChannel::accept_with_config(sock, &sec_w, "worker-1", &[], &HashMap::new())
-                    .await
-                    .unwrap();
+            let mut ch = SecureTcpChannel::accept_with_config(
+                sock,
+                &sec_w,
+                "worker-1",
+                &[],
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
             ch.shutdown().await;
 
             // Second connection on same worker: attacker replays captured c2w transcript
             let (sock2, _) = worker_listener.accept().await.unwrap();
-            let res2 =
-                SecureTcpChannel::accept_with_config(sock2, &sec_w, "worker-1", &[], &HashMap::new())
-                    .await;
+            let res2 = SecureTcpChannel::accept_with_config(
+                sock2,
+                &sec_w,
+                "worker-1",
+                &[],
+                &HashMap::new(),
+            )
+            .await;
             assert!(
                 res2.is_err(),
                 "Worker must reject replayed handshake bytes due to fresh server_nonce"

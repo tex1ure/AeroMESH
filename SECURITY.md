@@ -29,7 +29,7 @@ flowchart TB
 
     subgraph T1["Tier 1 · FastAPI Gateway (127.0.0.1:7860)"]
         GW["Loopback Guard (verify_gateway_access)<br/>8 MB JSON Payload Cap · RFC 7230 Header Filter<br/>Injects AEROMESH_API_KEY Upstream"]
-        PAIR["Ephemeral Pairing Listener (:50053)<br/>PBKDF2-SHA256 + Encrypt-then-MAC · 5m TTL"]
+        PAIR["Ephemeral Pairing Listener (:50053)<br/>SPAKE2-P256 PAKE + ChaCha20-Poly1305 · 3m Single-Use"]
     end
 
     subgraph T2["Tier 2 · Axum Coordinator (127.0.0.1:8080)"]
@@ -55,7 +55,7 @@ flowchart TB
 | **Web Gateway** | `127.0.0.1:7860` | HTTP / SSE | Loopback allowlist or `AEROMESH_GATEWAY_API_KEY` | Loopback only |
 | **Coordinator API** | `127.0.0.1:8080` | HTTP / JSON | Constant-time Bearer (`AEROMESH_API_KEY`) | Loopback or private Tailnet |
 | **Worker Mesh** | `0.0.0.0:50052` | Binary TCP (`AERO`) | SHA-256 handshake (`AEROMESH_WORKER_SECRET`) | LAN / Tailscale ACLs only |
-| **Pairing Listener** | `0.0.0.0:50053` *(off by default)* | Encrypted JSON over TCP | 6-digit one-time PIN (PBKDF2 + HMAC-SHA256) | Ephemeral (max 5 min while hosting) |
+| **Pairing Listener** | `0.0.0.0:50053` *(off by default; `AEROMESH_PAIRING_BIND_OVERLAY_ONLY` restricts to Tailscale IP)* | `aeromesh-pair-v2` (JSON over TCP) | 6-digit single-use PIN (RFC 9382 SPAKE2-P256 + ChaCha20-Poly1305) | Ephemeral (max 3 min, single-use while hosting) |
 | **Peer Model Sync** | `0.0.0.0:50054` | Authenticated TCP (`aeromesh-sync-v1`) | Mutual challenge-response HMAC-SHA256 (`AEROMESH_WORKER_SECRET`) | LAN / Tailscale ACLs only |
 
 ---
@@ -79,12 +79,12 @@ flowchart TB
 
 ## 4. One-Click Cluster Pairing Cryptography (:50053)
 
-To eliminate manual `.env` copy-pasting between machines, the **Cluster** tab supports one-click secret sync over Wi-Fi or Tailscale:
+To eliminate manual `.env` copy-pasting between machines, the **Cluster** tab supports one-click secret sync over Wi-Fi or Tailscale using `aeromesh-pair-v2`:
 
-1. **Off by default:** TCP port `50053` is closed unless the user explicitly clicks **Start Pairing Session**.
-2. **Short TTL & brute-force lockout:** Each session generates a fresh 6-digit PIN (`secrets.randbelow`), expires automatically after **5 minutes**, and locks out after **5 failed attempts**.
-3. **Key derivation:** A 16-byte random salt and the 6-digit PIN derive independent encryption and MAC keys via **PBKDF2-HMAC-SHA256** (200,000 iterations).
-4. **Encrypt-then-MAC:** The cluster payload (`AEROMESH_WORKER_SECRET`, node metadata, and local model list) is encrypted with a SHA-256 CTR-mode keystream and authenticated with **HMAC-SHA256** over `(salt || nonce || ciphertext)`. Decryption verifies the MAC with `hmac.compare_digest` before touching plaintext.
+1. **Off by default & optional overlay binding:** TCP port `50053` is closed unless the user explicitly clicks **Start Pairing Session**. Setting `AEROMESH_PAIRING_BIND_OVERLAY_ONLY=1` binds the listener strictly to the Tailscale IPv4 interface (`100.64.0.0/10`) and fails closed if Tailscale is inactive.
+2. **Short TTL, single-use & serialized brute-force lockout:** Each session generates a fresh 6-digit PIN (`secrets.randbelow`), expires automatically after **3 minutes (180s)**, closes immediately after **1** successful pairing, and serializes attempt accounting under an async/mutex lock to enforce permanent lockout after **5 failed attempts** (`pin_exhausted`).
+3. **Offline brute-force resistant PAKE (RFC 9382 SPAKE2-P256):** Passive network captures of `PAIR_INIT`, `PAIR_AUTH`, and `PAIR_FINISH` contain blinded NIST P-256 curve points `pA` and `pB` plus confirmation MACs derived from fresh per-socket ephemeral scalars (`x`, `y`). Without `x` or `y`, offline dictionary attacks over all `10^6` PINs cannot verify a candidate PIN against captured messages.
+4. **Mutual key confirmation & AEAD payload sealing:** Both sides validate incoming uncompressed SEC1 P-256 points (field range, non-infinity, curve equation), derive domain-separated subkeys via HKDF-SHA256 over the transcript hash `TT_hash`, exchange `confirm_joiner` / `confirm_host` HMAC-SHA256 tags verified in constant time, and seal `AEROMESH_WORKER_SECRET` with RFC 8439 **ChaCha20-Poly1305** bound to `TT_hash` and `session_id`. Legacy `aeromesh-pair-v1` frames are rejected cleanly with `unsupported_pairing_protocol`.
 5. **Coordinated key rotation & session revocation:** Clicking **Rotate Cluster Key** (`POST /api/cluster/pair/rotate`) acquires a serialization lock, writes a new 256-bit `AEROMESH_WORKER_SECRET`, increments `key_epoch`, purges gateway HTTP/sync session state, and notifies supervisor-managed workers via a loopback-only control endpoint (`POST /internal/rotate-cluster-key`) authenticated with a per-spawn `X-AeroMesh-Supervisor-Token` (unreachable to remote peers). Managed workers immediately abort pre-rotation TCP sessions tied to older epochs and reject new old-key handshakes; if live notification fails, the supervisor terminates and respawns the managed child with the fresh persisted secret (or returns HTTP `500`). Standalone/remote nodes outside the host supervisor cannot be remotely rotated and are returned explicitly in `unmanaged_peers_requiring_rejoin` (`partial_manual_action_required`) so operators rotate or re-pair those hosts directly.
 
 ### Peer Model Check & Sync Daemon (`:50054`)

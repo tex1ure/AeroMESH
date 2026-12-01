@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Optional
 
+import pairing_pake
 from peer_model_sync import (
     DEFAULT_SYNC_PORT,
     PeerModelSyncServer,
@@ -2995,13 +2996,56 @@ async def cancel_model_download(request: Request):
 
 
 # ============================================================================
-# ONE-CLICK CLUSTER PAIRING & ENCRYPTED SECRET SYNC (aeromesh-pair-v1)
+# ONE-CLICK CLUSTER PAIRING & ENCRYPTED SECRET SYNC (aeromesh-pair-v2, SPAKE2)
 # ============================================================================
 DEFAULT_PAIR_PORT = 50053
-PAIR_SESSION_TTL_SECS = 300
-PAIR_MAX_FAILED_ATTEMPTS = 5
-PAIR_PBKDF2_ITERS = 100_000
+PAIR_SESSION_TTL_SECS = pairing_pake.PAIR_SESSION_TTL_SECS
+PAIR_MAX_FAILED_ATTEMPTS = pairing_pake.PAIR_MAX_FAILED_ATTEMPTS
 PAIR_MAX_LINE_BYTES = 16 * 1024
+PAIR_PROTOCOL_V2 = pairing_pake.PAIR_PROTOCOL_V2
+PAIR_PROTOCOL_VERSION = pairing_pake.PAIR_PROTOCOL_VERSION
+
+
+def _is_tailscale_ipv4(ip_str: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(str(ip_str or "").strip())
+        return ip_obj.version == 4 and ip_obj in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
+
+
+def _is_loopback_host(host: str) -> bool:
+    clean = str(host or "").strip().lower()
+    if clean in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(clean).is_loopback
+    except ValueError:
+        return False
+
+
+def _resolve_pair_bind_host(requested: str = "0.0.0.0", ts_ip: Optional[str] = None) -> tuple[str, str]:
+    """Resolve bind address and classify transport_scope ('tailscale' | 'lan' | 'loopback')."""
+    resolved_ts = str(ts_ip if ts_ip is not None else get_tailscale_ip() or "").strip()
+    overlay_only = os.getenv("AEROMESH_PAIRING_BIND_OVERLAY_ONLY", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if overlay_only:
+        if not _is_tailscale_ipv4(resolved_ts):
+            raise RuntimeError(
+                "AEROMESH_PAIRING_BIND_OVERLAY_ONLY is enabled, but no active Tailscale IPv4 interface was found."
+            )
+        return resolved_ts, "tailscale"
+
+    clean_req = str(requested or "0.0.0.0").strip() or "0.0.0.0"
+    if _is_loopback_host(clean_req):
+        return clean_req, "loopback"
+    if _is_tailscale_ipv4(clean_req) or _is_tailscale_ipv4(resolved_ts):
+        return clean_req, "tailscale"
+    return clean_req, "lan"
 
 
 def get_paired_peers_file() -> str:
@@ -3072,50 +3116,6 @@ def _ensure_worker_secret() -> str:
     fresh = secrets.token_hex(32)
     _upsert_env_var("AEROMESH_WORKER_SECRET", fresh)
     return fresh
-
-
-def _derive_pair_session_keys(pin_digits: str, salt: bytes, host_nonce: bytes, client_nonce: bytes):
-    kdf_salt = salt + host_nonce + client_nonce
-    master = hashlib.pbkdf2_hmac("sha256", pin_digits.encode("utf-8"), kdf_salt, PAIR_PBKDF2_ITERS, dklen=32)
-    auth_key = hashlib.sha256(master + b"aeromesh-pair-v1-auth").digest()
-    enc_key = hashlib.sha256(master + b"aeromesh-pair-v1-enc").digest()
-    mac_key = hashlib.sha256(master + b"aeromesh-pair-v1-mac").digest()
-    return auth_key, enc_key, mac_key
-
-
-def _sha256_ctr_xor(enc_key: bytes, iv: bytes, data: bytes) -> bytes:
-    out = bytearray()
-    counter = 0
-    for off in range(0, len(data), 32):
-        chunk = data[off : off + 32]
-        block = hashlib.sha256(enc_key + iv + struct.pack(">I", counter)).digest()
-        out.extend(b ^ block[i] for i, b in enumerate(chunk))
-        counter = (counter + 1) & 0xFFFFFFFF
-    return bytes(out)
-
-
-def _pair_encrypt_and_mac(enc_key: bytes, mac_key: bytes, plaintext: bytes):
-    iv = secrets.token_bytes(16)
-    ciphertext = _sha256_ctr_xor(enc_key, iv, plaintext)
-    tag = hmac.new(mac_key, iv + ciphertext, hashlib.sha256).digest()
-    return iv, ciphertext, tag
-
-
-def _pair_verify_and_decrypt(enc_key: bytes, mac_key: bytes, iv: bytes, ciphertext: bytes, tag: bytes) -> bytes:
-    if len(iv) != 16 or len(tag) != 32:
-        raise ValueError("Invalid encrypted payload framing.")
-    expected = hmac.new(mac_key, iv + ciphertext, hashlib.sha256).digest()
-    if not hmac.compare_digest(expected, tag):
-        raise ValueError("Cryptographic integrity check failed on synced payload.")
-    return _sha256_ctr_xor(enc_key, iv, ciphertext)
-
-
-def _pair_client_proof(auth_key: bytes, client_nonce: bytes, host_nonce: bytes) -> bytes:
-    return hmac.new(auth_key, b"client-proof:" + client_nonce + host_nonce, hashlib.sha256).digest()
-
-
-def _pair_host_proof(auth_key: bytes, host_nonce: bytes, client_nonce: bytes) -> bytes:
-    return hmac.new(auth_key, b"host-proof:" + host_nonce + client_nonce, hashlib.sha256).digest()
 
 
 def _parse_pair_join_target(invite_code: str, host_raw: str, pin_raw: str):
@@ -3269,20 +3269,33 @@ class ClusterPairingManager:
         self.server: Optional[asyncio.AbstractServer] = None
         self.pin: str = ""
         self.port: int = DEFAULT_PAIR_PORT
-        self.salt: bytes = b""
+        self.bind_host: str = "0.0.0.0"
+        self.transport_scope: str = "lan"
         self.expires_at: float = 0.0
         self.failed_attempts: int = 0
         self.paired_count: int = 0
         self.active: bool = False
+        self.pin_exhausted: bool = False
         self._expiry_task: Optional[asyncio.Task] = None
+        self._loop_locks: dict = {}
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._loop_locks.get(id(loop))
+        if lock is None:
+            lock = asyncio.Lock()
+            self._loop_locks[id(loop)] = lock
+        return lock
 
     def is_active(self) -> bool:
         if self.active and time.time() >= self.expires_at:
             self.active = False
+            self.pin = ""
         return self.active
 
     async def stop(self) -> None:
         self.active = False
+        self.pin = ""
         if self._expiry_task and not self._expiry_task.done():
             self._expiry_task.cancel()
         self._expiry_task = None
@@ -3294,29 +3307,38 @@ class ClusterPairingManager:
                 pass
             self.server = None
 
-    async def start(self, bind_host: str = "0.0.0.0", preferred_port: int = DEFAULT_PAIR_PORT) -> dict:
+    async def start(
+        self,
+        bind_host: Optional[str] = None,
+        preferred_port: int = DEFAULT_PAIR_PORT,
+    ) -> dict:
         await self.stop()
         _ensure_worker_secret()
+
+        requested_bind = bind_host if bind_host is not None else "0.0.0.0"
+        resolved_bind, scope = _resolve_pair_bind_host(requested_bind)
 
         server = None
         bound_port = preferred_port
         for p in range(preferred_port, preferred_port + 6):
             try:
-                server = await asyncio.start_server(self._handle_client, bind_host, p)
+                server = await asyncio.start_server(self._handle_client, resolved_bind, p)
                 bound_port = p
                 break
             except OSError:
                 continue
         if server is None:
-            raise RuntimeError(f"Could not bind pairing port {preferred_port}.")
+            raise RuntimeError(f"Could not bind pairing port {preferred_port} on {resolved_bind}.")
 
         self.server = server
         self.port = bound_port
+        self.bind_host = resolved_bind
+        self.transport_scope = scope
         self.pin = f"{secrets.randbelow(1_000_000):06d}"
-        self.salt = secrets.token_bytes(16)
         self.expires_at = time.time() + PAIR_SESSION_TTL_SECS
         self.failed_attempts = 0
         self.paired_count = 0
+        self.pin_exhausted = False
         self.active = True
 
         async def _auto_expire():
@@ -3332,14 +3354,8 @@ class ClusterPairingManager:
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer_info = writer.get_extra_info("peername")
         peer_ip = peer_info[0] if isinstance(peer_info, tuple) and peer_info else "127.0.0.1"
+        pake_session: Optional[pairing_pake.Spake2HostSession] = None
         try:
-            msg = await _pair_read_json_line(reader)
-            op = str(msg.get("op", ""))
-            now = time.time()
-            if not self.is_active():
-                await _pair_write_json_line(writer, {"ok": False, "error": "Pairing session expired."})
-                return
-
             wifi_ip = get_local_wifi_ip()
             ts_ip = get_tailscale_ip()
             node_name = _local_node_name()
@@ -3349,73 +3365,190 @@ class ClusterPairingManager:
             secret = _ensure_worker_secret()
             fp = _secret_fingerprint(secret)
 
-            if op == "probe":
-                await _pair_write_json_line(writer, {
+            async with self._get_lock():
+                if not self.is_active() or self.pin_exhausted or self.paired_count > 0:
+                    err_code = "pin_exhausted" if self.pin_exhausted else "pairing_session_unavailable"
+                    await _pair_write_json_line(
+                        writer,
+                        {
+                            "ok": False,
+                            "protocol": PAIR_PROTOCOL_V2,
+                            "version": PAIR_PROTOCOL_VERSION,
+                            "error": err_code,
+                            "detail": "Pairing session expired, exhausted, or already consumed.",
+                        },
+                    )
+                    return
+                session_id = secrets.token_hex(16)
+                pin_snapshot = self.pin
+                now = time.time()
+                pake_session = await asyncio.to_thread(
+                    pairing_pake.Spake2HostSession,
+                    node_name,
+                    session_id,
+                    pin_snapshot,
+                )
+
+            await _pair_write_json_line(
+                writer,
+                {
                     "ok": True,
-                    "protocol": "aeromesh-pair-v1",
+                    "op": "PAIR_INIT",
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "session_id": session_id,
+                    "host_id": node_name,
+                    "pB": pake_session.public_message_bytes().hex(),
                     "node_name": node_name,
                     "gpu": gpu,
                     "wifi_ip": wifi_ip,
                     "tailscale_ip": ts_ip,
-                    "pair_port": self.port,
-                    "expires_in": max(0, int(self.expires_at - now)),
+                    "worker_endpoint": worker_ep,
+                    "models": models,
                     "cluster_fingerprint": fp,
-                })
-                return
-
-            if op != "hello":
-                await _pair_write_json_line(writer, {"ok": False, "error": "Expected hello or probe."})
-                return
-
-            client_nonce = bytes.fromhex(str(msg.get("client_nonce", "")))
-            if len(client_nonce) != 16:
-                await _pair_write_json_line(writer, {"ok": False, "error": "Invalid client nonce length."})
-                return
-
-            host_nonce = secrets.token_bytes(16)
-            await _pair_write_json_line(writer, {
-                "ok": True,
-                "protocol": "aeromesh-pair-v1",
-                "host_nonce": host_nonce.hex(),
-                "salt": self.salt.hex(),
-                "node_name": node_name,
-                "gpu": gpu,
-                "wifi_ip": wifi_ip,
-                "tailscale_ip": ts_ip,
-                "worker_endpoint": worker_ep,
-                "models": models,
-                "cluster_fingerprint": fp,
-            })
-
-            verify_msg = await _pair_read_json_line(reader)
-            if verify_msg.get("op") != "verify":
-                await _pair_write_json_line(writer, {"ok": False, "error": "Expected verify step."})
-                return
-
-            proof_bytes = bytes.fromhex(str(verify_msg.get("proof", "")))
-            auth_key, enc_key, mac_key = await asyncio.to_thread(
-                _derive_pair_session_keys, self.pin, self.salt, host_nonce, client_nonce
+                    "transport_scope": self.transport_scope,
+                    "expires_in": max(0, int(self.expires_at - now)),
+                },
             )
-            expected = _pair_client_proof(auth_key, client_nonce, host_nonce)
-            if not hmac.compare_digest(expected, proof_bytes):
-                self.failed_attempts += 1
-                if self.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS:
-                    await _pair_write_json_line(
-                        writer,
-                        {"ok": False, "error": "Too many invalid attempts. Pairing session locked and closed."},
-                    )
-                    asyncio.create_task(self.stop())
-                else:
-                    rem = max(0, PAIR_MAX_FAILED_ATTEMPTS - self.failed_attempts)
-                    await _pair_write_json_line(
-                        writer,
-                        {"ok": False, "error": f"Invalid pairing code ({rem} attempts left)."},
-                    )
+
+            try:
+                msg = await _pair_read_json_line(reader)
+            except (asyncio.IncompleteReadError, ValueError):
                 return
 
-            secret_payload = json.dumps({"worker_secret": secret, "cluster_fingerprint": fp}).encode("utf-8")
-            iv, ciphertext, tag = _pair_encrypt_and_mac(enc_key, mac_key, secret_payload)
-            host_proof = _pair_host_proof(auth_key, host_nonce, client_nonce)
+            if not isinstance(msg, dict):
+                return
+
+            op = str(msg.get("op", ""))
+            if op == "probe":
+                await _pair_write_json_line(
+                    writer,
+                    {
+                        "ok": True,
+                        "protocol": PAIR_PROTOCOL_V2,
+                        "version": PAIR_PROTOCOL_VERSION,
+                        "node_name": node_name,
+                        "gpu": gpu,
+                        "wifi_ip": wifi_ip,
+                        "tailscale_ip": ts_ip,
+                        "pair_port": self.port,
+                        "expires_in": max(0, int(self.expires_at - time.time())),
+                        "cluster_fingerprint": fp,
+                        "transport_scope": self.transport_scope,
+                    },
+                )
+                return
+
+            msg_proto = str(msg.get("protocol", ""))
+            try:
+                msg_ver = int(msg.get("version") or 0)
+            except (TypeError, ValueError):
+                msg_ver = 0
+            if msg_proto != PAIR_PROTOCOL_V2 or msg_ver != PAIR_PROTOCOL_VERSION or op != "PAIR_AUTH":
+                await _pair_write_json_line(
+                    writer,
+                    {
+                        "ok": False,
+                        "protocol": PAIR_PROTOCOL_V2,
+                        "version": PAIR_PROTOCOL_VERSION,
+                        "error": "unsupported_pairing_protocol",
+                        "min_version": PAIR_PROTOCOL_VERSION,
+                        "detail": "Peer sent an unsupported or legacy pairing frame; aeromesh-pair-v2 is required.",
+                    },
+                )
+                return
+
+            if str(msg.get("session_id", "")) != session_id:
+                await _pair_write_json_line(
+                    writer,
+                    {
+                        "ok": False,
+                        "protocol": PAIR_PROTOCOL_V2,
+                        "version": PAIR_PROTOCOL_VERSION,
+                        "error": "session_mismatch",
+                        "detail": "Pairing session ID mismatch.",
+                    },
+                )
+                return
+
+            joiner_id = str(msg.get("joiner_id") or msg.get("node_name") or "Remote-Node")[:80]
+            try:
+                pa_bytes = bytes.fromhex(str(msg.get("pA", "")))
+                confirm_joiner = bytes.fromhex(str(msg.get("confirm_joiner", "")))
+            except ValueError:
+                pa_bytes = b""
+                confirm_joiner = b""
+
+            secret_payload = json.dumps(
+                {
+                    "worker_secret": secret,
+                    "cluster_fingerprint": fp,
+                    "key_epoch": _CLUSTER_KEY_EPOCH,
+                    "host_id": node_name,
+                }
+            ).encode("utf-8")
+
+            should_stop = False
+            async with self._get_lock():
+                if not self.is_active() or self.pin_exhausted or self.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS or self.paired_count > 0:
+                    err_code = "pin_exhausted" if self.pin_exhausted else "pairing_session_unavailable"
+                    await _pair_write_json_line(
+                        writer,
+                        {
+                            "ok": False,
+                            "protocol": PAIR_PROTOCOL_V2,
+                            "version": PAIR_PROTOCOL_VERSION,
+                            "error": err_code,
+                            "detail": "Pairing session locked, expired, or already completed.",
+                        },
+                    )
+                    return
+
+                try:
+                    confirm_host, nonce, ciphertext = pake_session.finish_and_seal(
+                        joiner_id, pa_bytes, confirm_joiner, secret_payload
+                    )
+                except pairing_pake.PakeError as exc:
+                    self.failed_attempts += 1
+                    if self.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS:
+                        self.pin_exhausted = True
+                        self.active = False
+                        self.pin = ""
+                        should_stop = True
+                        await _pair_write_json_line(
+                            writer,
+                            {
+                                "ok": False,
+                                "protocol": PAIR_PROTOCOL_V2,
+                                "version": PAIR_PROTOCOL_VERSION,
+                                "error": "pin_exhausted",
+                                "attempts_remaining": 0,
+                                "detail": "Too many invalid pairing attempts. Pairing session locked and closed.",
+                            },
+                        )
+                    else:
+                        rem = max(0, PAIR_MAX_FAILED_ATTEMPTS - self.failed_attempts)
+                        err_out = "invalid_point" if exc.code == "invalid_point" else "invalid_pin"
+                        await _pair_write_json_line(
+                            writer,
+                            {
+                                "ok": False,
+                                "protocol": PAIR_PROTOCOL_V2,
+                                "version": PAIR_PROTOCOL_VERSION,
+                                "error": err_out,
+                                "attempts_remaining": rem,
+                                "detail": f"Invalid pairing credentials ({rem} attempts remaining).",
+                            },
+                        )
+                    if should_stop:
+                        asyncio.create_task(self.stop())
+                    return
+
+                # Single-use consumption on first successful authenticated join.
+                self.paired_count += 1
+                self.active = False
+                self.pin = ""
+                should_stop = True
 
             peer_wifi = str(msg.get("wifi_ip", "")).strip()
             if not peer_wifi or peer_wifi == "127.0.0.1":
@@ -3426,27 +3559,36 @@ class ClusterPairingManager:
                 peer_ep = _preferred_worker_endpoint(peer_wifi, peer_ts)
             peer_models = [str(m) for m in (msg.get("models") or []) if isinstance(m, str)][:100]
             ts_now = int(time.time())
-            upsert_paired_peer({
-                "id": hashlib.sha256(peer_ep.encode("utf-8")).digest()[:6].hex(),
-                "node_name": str(msg.get("node_name", "Remote-Node"))[:80],
-                "gpu": str(msg.get("gpu", "GPU / CPU"))[:120],
-                "wifi_ip": peer_wifi,
-                "tailscale_ip": peer_ts,
-                "worker_endpoint": peer_ep,
-                "models": peer_models,
-                "cluster_fingerprint": fp,
-                "paired_at": ts_now,
-                "last_seen_at": ts_now,
-            })
-            self.paired_count += 1
+            upsert_paired_peer(
+                {
+                    "id": hashlib.sha256(peer_ep.encode("utf-8")).digest()[:6].hex(),
+                    "node_name": str(msg.get("node_name") or joiner_id)[:80],
+                    "gpu": str(msg.get("gpu", "GPU / CPU"))[:120],
+                    "wifi_ip": peer_wifi,
+                    "tailscale_ip": peer_ts,
+                    "worker_endpoint": peer_ep,
+                    "models": peer_models,
+                    "cluster_fingerprint": fp,
+                    "paired_at": ts_now,
+                    "last_seen_at": ts_now,
+                }
+            )
 
-            await _pair_write_json_line(writer, {
-                "ok": True,
-                "host_proof": host_proof.hex(),
-                "iv": iv.hex(),
-                "ciphertext": ciphertext.hex(),
-                "tag": tag.hex(),
-            })
+            await _pair_write_json_line(
+                writer,
+                {
+                    "ok": True,
+                    "op": "PAIR_FINISH",
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "session_id": session_id,
+                    "confirm_host": confirm_host.hex(),
+                    "nonce": nonce.hex(),
+                    "ciphertext": ciphertext.hex(),
+                },
+            )
+            if should_stop:
+                asyncio.create_task(self.stop())
         except Exception:
             pass
         finally:
@@ -3463,12 +3605,16 @@ class ClusterPairingManager:
         ts_ip = get_tailscale_ip()
         local_models = _local_llm_models()
         now = time.time()
+        _, default_scope = _resolve_pair_bind_host(self.bind_host, ts_ip) if not self.is_active() else (self.bind_host, self.transport_scope)
 
         session_obj = None
         if self.is_active():
-            primary_host = ts_ip if (ts_ip and ts_ip not in ("Not Connected", "Local") and "." in ts_ip) else wifi_ip
+            primary_host = ts_ip if _is_tailscale_ipv4(ts_ip) else wifi_ip
             session_obj = {
                 "active": True,
+                "protocol": PAIR_PROTOCOL_V2,
+                "protocol_version": PAIR_PROTOCOL_VERSION,
+                "transport_scope": self.transport_scope,
                 "pin": self.pin,
                 "pin_formatted": _format_pin_display(self.pin),
                 "port": self.port,
@@ -3476,6 +3622,7 @@ class ClusterPairingManager:
                 "failed_attempts": self.failed_attempts,
                 "max_attempts": PAIR_MAX_FAILED_ATTEMPTS,
                 "paired_count": self.paired_count,
+                "pin_exhausted": self.pin_exhausted,
                 "invite_code": f"AERO-{primary_host}:{self.port}-{self.pin}",
                 "invite_lan": f"AERO-{wifi_ip}:{self.port}-{self.pin}",
             }
@@ -3499,6 +3646,11 @@ class ClusterPairingManager:
             "sync_active": peer_sync_server.active,
             "secret_configured": bool(secret),
             "cluster_fingerprint": fp,
+            "protocol": PAIR_PROTOCOL_V2,
+            "protocol_version": PAIR_PROTOCOL_VERSION,
+            "transport_scope": self.transport_scope if self.is_active() else default_scope,
+            "overlay_only": os.getenv("AEROMESH_PAIRING_BIND_OVERLAY_ONLY", "").strip().lower() in ("1", "true", "yes", "on"),
+            "pin_exhausted": self.pin_exhausted,
             "local_models": local_models,
             "session": session_obj,
             "paired_peers": peers_out,
@@ -3518,52 +3670,83 @@ async def _join_pairing_host(invite_code: str = "", host_raw: str = "", pin_raw:
         )
 
     try:
-        client_nonce = secrets.token_bytes(16)
+        init_msg = await _pair_read_json_line(reader)
+        if not init_msg.get("ok"):
+            err = str(init_msg.get("error") or "Host rejected pairing connection.")
+            if err == "pin_exhausted":
+                raise PermissionError(
+                    "pin_exhausted: Host pairing session is locked after too many wrong attempts. Start a new pairing session on the host."
+                )
+            if err == "unsupported_pairing_protocol":
+                raise ValueError(
+                    "unsupported_pairing_protocol: Peer is running an older incompatible pairing protocol; update the peer node before pairing."
+                )
+            raise ValueError(init_msg.get("detail") or err)
+
+        if str(init_msg.get("protocol", "")) != PAIR_PROTOCOL_V2 or int(init_msg.get("version") or 0) != PAIR_PROTOCOL_VERSION:
+            raise ValueError(
+                "unsupported_pairing_protocol: Peer is running an older incompatible pairing protocol; update the peer node before pairing."
+            )
+
+        session_id = str(init_msg.get("session_id", "")).strip()
+        host_id = str(init_msg.get("host_id") or init_msg.get("node_name") or host).strip()
+        pb_bytes = bytes.fromhex(str(init_msg.get("pB", "")))
+        if not session_id or len(pb_bytes) != 65:
+            raise ValueError("Invalid SPAKE2 PAIR_INIT parameters from host.")
+
+        my_name = _local_node_name()
         my_wifi = get_local_wifi_ip()
         my_ts = get_tailscale_ip()
-        await _pair_write_json_line(writer, {
-            "op": "hello",
-            "protocol": "aeromesh-pair-v1",
-            "client_nonce": client_nonce.hex(),
-            "node_name": _local_node_name(),
-            "gpu": get_gpu_summary(),
-            "wifi_ip": my_wifi,
-            "tailscale_ip": my_ts,
-            "worker_endpoint": _preferred_worker_endpoint(my_wifi, my_ts),
-            "models": _local_llm_models(),
-        })
 
-        challenge = await _pair_read_json_line(reader)
-        if not challenge.get("ok"):
-            raise ValueError(challenge.get("error") or "Host rejected pairing hello.")
+        joiner_session = await asyncio.to_thread(pairing_pake.Spake2JoinerSession, my_name, pin_digits)
+        pa_bytes, confirm_joiner = joiner_session.start(host_id, session_id, pb_bytes)
 
-        host_nonce = bytes.fromhex(str(challenge.get("host_nonce", "")))
-        salt = bytes.fromhex(str(challenge.get("salt", "")))
-        if len(host_nonce) != 16 or len(salt) != 16:
-            raise ValueError("Invalid handshake parameters from host.")
-
-        auth_key, enc_key, mac_key = await asyncio.to_thread(
-            _derive_pair_session_keys, pin_digits, salt, host_nonce, client_nonce
+        await _pair_write_json_line(
+            writer,
+            {
+                "op": "PAIR_AUTH",
+                "protocol": PAIR_PROTOCOL_V2,
+                "version": PAIR_PROTOCOL_VERSION,
+                "session_id": session_id,
+                "joiner_id": my_name,
+                "pA": pa_bytes.hex(),
+                "confirm_joiner": confirm_joiner.hex(),
+                "node_name": my_name,
+                "gpu": get_gpu_summary(),
+                "wifi_ip": my_wifi,
+                "tailscale_ip": my_ts,
+                "worker_endpoint": _preferred_worker_endpoint(my_wifi, my_ts),
+                "models": _local_llm_models(),
+            },
         )
-        proof = _pair_client_proof(auth_key, client_nonce, host_nonce)
-        await _pair_write_json_line(writer, {"op": "verify", "proof": proof.hex()})
 
         resp = await _pair_read_json_line(reader)
         if not resp.get("ok"):
-            raise PermissionError(resp.get("error") or "Pairing code rejected by host.")
+            err = str(resp.get("error") or "Pairing code rejected by host.")
+            if err == "pin_exhausted":
+                raise PermissionError(
+                    "pin_exhausted: Too many invalid attempts; host locked and closed this pairing session."
+                )
+            if err == "unsupported_pairing_protocol":
+                raise ValueError(
+                    "unsupported_pairing_protocol: Peer is running an older incompatible pairing protocol; update the peer node before pairing."
+                )
+            if err in ("invalid_pin", "invalid_point"):
+                raise PermissionError(resp.get("detail") or err)
+            raise ValueError(resp.get("detail") or err)
 
-        host_proof = bytes.fromhex(str(resp.get("host_proof", "")))
-        expected_hp = _pair_host_proof(auth_key, host_nonce, client_nonce)
-        if not hmac.compare_digest(expected_hp, host_proof):
-            raise ValueError("Mutual host authentication failed. Aborted secret sync.")
+        if (
+            str(resp.get("protocol", "")) != PAIR_PROTOCOL_V2
+            or int(resp.get("version") or 0) != PAIR_PROTOCOL_VERSION
+            or str(resp.get("session_id", "")) != session_id
+        ):
+            raise ValueError("Invalid PAIR_FINISH envelope from host.")
 
-        plaintext = _pair_verify_and_decrypt(
-            enc_key,
-            mac_key,
-            bytes.fromhex(str(resp.get("iv", ""))),
-            bytes.fromhex(str(resp.get("ciphertext", ""))),
-            bytes.fromhex(str(resp.get("tag", ""))),
-        )
+        confirm_host = bytes.fromhex(str(resp.get("confirm_host", "")))
+        nonce = bytes.fromhex(str(resp.get("nonce", "")))
+        ciphertext = bytes.fromhex(str(resp.get("ciphertext", "")))
+        plaintext = joiner_session.verify_and_decrypt(confirm_host, nonce, ciphertext)
+
         payload = json.loads(plaintext.decode("utf-8"))
         new_secret = str(payload.get("worker_secret", "")).strip()
         if len(new_secret) < 16:
@@ -3572,34 +3755,40 @@ async def _join_pairing_host(invite_code: str = "", host_raw: str = "", pin_raw:
         _upsert_env_var("AEROMESH_WORKER_SECRET", new_secret)
         fp = _secret_fingerprint(new_secret)
 
-        host_name = str(challenge.get("node_name") or host)[:80]
-        host_gpu = str(challenge.get("gpu") or "GPU / CPU")[:120]
-        host_wifi = str(challenge.get("wifi_ip") or host)
-        host_ts = str(challenge.get("tailscale_ip") or "Not Connected")
-        host_ep = str(challenge.get("worker_endpoint") or "").strip()
+        host_name = str(init_msg.get("node_name") or host)[:80]
+        host_gpu = str(init_msg.get("gpu") or "GPU / CPU")[:120]
+        host_wifi = str(init_msg.get("wifi_ip") or host)
+        host_ts = str(init_msg.get("tailscale_ip") or "Not Connected")
+        host_ep = str(init_msg.get("worker_endpoint") or "").strip()
         if not host_ep or host_ep.startswith("127.0.0.1"):
             host_ep = f"{host}:50052"
-        host_models = [str(m) for m in (challenge.get("models") or []) if isinstance(m, str)][:100]
+        host_models = [str(m) for m in (init_msg.get("models") or []) if isinstance(m, str)][:100]
         ts_now = int(time.time())
-        upsert_paired_peer({
-            "id": hashlib.sha256(host_ep.encode("utf-8")).digest()[:6].hex(),
-            "node_name": host_name,
-            "gpu": host_gpu,
-            "wifi_ip": host_wifi,
-            "tailscale_ip": host_ts,
-            "worker_endpoint": host_ep,
-            "models": host_models,
-            "cluster_fingerprint": fp,
-            "paired_at": ts_now,
-            "last_seen_at": ts_now,
-        })
+        upsert_paired_peer(
+            {
+                "id": hashlib.sha256(host_ep.encode("utf-8")).digest()[:6].hex(),
+                "node_name": host_name,
+                "gpu": host_gpu,
+                "wifi_ip": host_wifi,
+                "tailscale_ip": host_ts,
+                "worker_endpoint": host_ep,
+                "models": host_models,
+                "cluster_fingerprint": fp,
+                "paired_at": ts_now,
+                "last_seen_at": ts_now,
+            }
+        )
 
         return {
             "status": "paired",
+            "protocol": PAIR_PROTOCOL_V2,
+            "protocol_version": PAIR_PROTOCOL_VERSION,
             "paired_with": host_name,
             "cluster_fingerprint": fp,
             "pair_status": pairing_manager.status_payload(),
         }
+    except pairing_pake.PakeError as exc:
+        raise ValueError(f"Pairing cryptographic verification failed ({exc.code}): {exc.message}")
     finally:
         try:
             writer.close()
@@ -3677,9 +3866,8 @@ async def cluster_pair_discover():
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, DEFAULT_PAIR_PORT), timeout=0.45)
             try:
-                await _pair_write_json_line(writer, {"op": "probe"})
                 info = await _pair_read_json_line(reader)
-                if info.get("ok"):
+                if info.get("ok") and str(info.get("protocol", "")) == PAIR_PROTOCOL_V2 and int(info.get("version") or 0) == PAIR_PROTOCOL_VERSION:
                     return {
                         "host": ip,
                         "port": DEFAULT_PAIR_PORT,
@@ -3688,6 +3876,8 @@ async def cluster_pair_discover():
                         "gpu": info.get("gpu") or "GPU / CPU",
                         "expires_in": info.get("expires_in") or 0,
                         "cluster_fingerprint": info.get("cluster_fingerprint") or "",
+                        "protocol_version": PAIR_PROTOCOL_VERSION,
+                        "transport_scope": info.get("transport_scope") or ("tailscale" if net_type == "Tailscale" else "lan"),
                     }
             finally:
                 writer.close()

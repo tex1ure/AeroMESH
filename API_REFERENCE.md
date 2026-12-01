@@ -230,11 +230,11 @@ Hosted by the FastAPI gateway (`:7860`) to securely pair two or more machines ov
 
 | Method | Route | Description |
 |:---|:---|:---|
-| `GET` | `/api/cluster/pair/status` | Returns local cluster key fingerprint (`KEY-XXXX-XXXX`), Wi-Fi & Tailscale IPs, active host session info, and saved paired peers with live model compatibility. |
-| `POST` | `/api/cluster/pair/start` | Opens a 5-minute encrypted pairing listener on TCP `:50053`. Returns a 6-digit PIN and copyable `AERO-<ip>:50053-<pin>` invite tokens for both Tailscale and Wi-Fi LAN. |
+| `GET` | `/api/cluster/pair/status` | Returns local cluster key fingerprint (`KEY-XXXX-XXXX`), Wi-Fi & Tailscale IPs, `protocol_version` (`2`), `transport_scope` (`"tailscale" \| "lan" \| "loopback"`), `overlay_only`, active host session info, and saved paired peers with live model compatibility. |
+| `POST` | `/api/cluster/pair/start` | Opens a 3-minute (180s), single-use `aeromesh-pair-v2` (SPAKE2-P256) listener on TCP `:50053` (or exclusively on Tailscale overlay when `AEROMESH_PAIRING_BIND_OVERLAY_ONLY=1`). Returns a 6-digit PIN and copyable `AERO-<ip>:50053-<pin>` invite tokens. |
 | `POST` | `/api/cluster/pair/stop` | Immediately closes the active `:50053` pairing listener. |
-| `GET` | `/api/cluster/pair/discover` | Probes Wi-Fi LAN and Tailscale peers for active `:50053` pairing hosts. |
-| `POST` | `/api/cluster/pair/join` | Connects to a host using `invite_code` (or `host` + `pin`), authenticates and decrypts `AEROMESH_WORKER_SECRET`, persists it to `.env`, and exchanges GPU/model inventories. |
+| `GET` | `/api/cluster/pair/discover` | Probes Wi-Fi LAN and Tailscale peers for active `:50053` `aeromesh-pair-v2` pairing hosts (`protocol_version`, `transport_scope`). |
+| `POST` | `/api/cluster/pair/join` | Connects to a host using `invite_code` (or `host` + `pin`), runs RFC 9382 SPAKE2-P256 key confirmation (`aeromesh-pair-v2`), decrypts `AEROMESH_WORKER_SECRET` via ChaCha20-Poly1305 AEAD, persists it to `.env`, and rejects legacy `v1` peers (`unsupported_pairing_protocol`). |
 | `POST` | `/api/cluster/pair/rotate` | Atomically rotates `AEROMESH_WORKER_SECRET`, increments `key_epoch`, revokes active local sync and managed-worker sessions synchronously (restarting unresponsive managed children or failing HTTP `500`), and returns per-worker revocation state plus `unmanaged_peers_requiring_rejoin`. |
 | `POST` | `/api/cluster/pair/remove` | Removes a saved peer (`{"id": "..."}`) from the local paired-node registry. |
 
