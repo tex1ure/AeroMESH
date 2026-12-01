@@ -148,3 +148,13 @@ Before nodes share `AEROMESH_WORKER_SECRET`, initial secret exchange runs over `
 1. **Per-connection ephemeral blinding (`PAIR_INIT`)**: On TCP connect, the host generates a fresh `session_id` and single-use ephemeral scalar $y \in [1, n-1]$, outputting $p_B = y \cdot G + w \cdot N$ (`version: 2`, `protocol: "aeromesh-pair-v2"`).
 2. **Joiner key derivation & confirmation (`PAIR_AUTH`)**: The joiner rejects any non-v2 host (`unsupported_pairing_protocol`), validates $p_B$ (on-curve, non-infinity, NIST P-256 cofactor 1), generates ephemeral $x \in [1, n-1]$, sends $p_A = x \cdot G + w \cdot M$ and `confirm_joiner = HMAC-SHA256(HKDF("aeromesh-pairing-v2-confirm-joiner"), TT_hash)`.
 3. **Host verification, lockout & AEAD sealing (`PAIR_FINISH`)**: Under an attempt lock enforcing a 5-guess cap (`pin_exhausted`), 180s TTL, and single-use session consumption, the host verifies `confirm_joiner` in constant time before emitting `confirm_host` and sealing `AEROMESH_WORKER_SECRET` with ChaCha20-Poly1305 bound to `TT_hash` and `session_id`.
+
+---
+
+## 8. Peer Model Sync Protocol (`aeromesh-sync-v2`, TCP `:50054`)
+
+Peer GGUF inspection and pre-execution synchronization run over `aeromesh-sync-v2` (`peer_model_sync.py`):
+
+1. **Transcript-bound mutual v2 handshake**: Client and server exchange 16-byte nonces, reject any `version != 2` peer (`unsupported_sync_protocol`), hash `(version, op, normalized filename, server_nonce, client_nonce)` into `H`, verify directional HKDF-HMAC tags, and switch all traffic into `EncryptedSyncStream`.
+2. **ChaCha20-Poly1305 AEAD framing**: Each binary frame (`14`-byte header `type|flags|seq|ct_len`) enforces `ct_len <= 2 MiB + 4 KiB` before reading, uses `dir || seq` as the 12-byte nonce, binds `(H, type, flags, seq)` in AAD, and aborts + zeroizes keys immediately on `InvalidTag` or sequence mismatch.
+3. **Full-file streaming SHA-256 & atomic publish**: Sampled-window fingerprinting is removed; `compute_file_sha256` streams the complete `.gguf` with `(realpath, size, mtime_ns, ino)` cache validation. Receivers buffer into private `.aeromesh-sync-<uuid>.part` files, enforce GGUF magic and `METADATA -> DATA -> COMMIT(FINAL)` byte/SHA-256 equality (and sender open-fd TOCTOU checks), flush + `os.fsync()`, and publish atomically via `os.replace`—preferring Tailscale overlay (`AEROMESH_SYNC_BIND_OVERLAY_ONLY=1`) over untrusted LANs.

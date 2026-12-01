@@ -25,13 +25,20 @@ from typing import Optional
 import pairing_pake
 from peer_model_sync import (
     DEFAULT_SYNC_PORT,
+    SYNC_PROTOCOL_NUM_VERSION,
+    SYNC_PROTOCOL_VERSION,
     PeerModelSyncServer,
     PeerSyncJobManager,
+    SyncAuthError,
+    SyncIntegrityError,
+    SyncProtocolError,
     build_cluster_model_matrix,
     build_local_model_manifest,
     extract_host_from_endpoint,
     fetch_peer_manifest,
+    is_slice_filename,
     resolve_confined_gguf,
+    sync_overlay_only_enabled,
     validate_gguf_filename,
     validate_peer_host,
 )
@@ -625,7 +632,7 @@ async def lifespan(app: FastAPI):
     if os.environ.get("AEROMESH_DISABLE_SYNC_SERVER", "").strip() not in ("1", "true", "yes"):
         try:
             sync_port = int(os.environ.get("AEROMESH_SYNC_PORT", str(DEFAULT_SYNC_PORT)))
-            await peer_sync_server.start(bind_host="0.0.0.0", port=sync_port)
+            await peer_sync_server.start(bind_host="0.0.0.0", port=sync_port, ts_ip=get_tailscale_ip())
         except Exception as exc:
             logger.warning("Peer Model Sync daemon did not bind TCP port: %s", exc)
     yield
@@ -1570,7 +1577,7 @@ async def node_state():
     for models_dir in get_models_dirs():
         if os.path.isdir(models_dir):
             for f in sorted(os.listdir(models_dir)):
-                if f.endswith(".gguf") and not _is_slice_file(f) and not f.startswith(".aeromesh_"):
+                if f.endswith(".gguf") and not _is_slice_file(f) and not is_slice_filename(f):
                     if f not in seen_gguf:
                         seen_gguf.add(f)
                         gguf_models.append(f)
@@ -3233,7 +3240,7 @@ def _local_llm_models() -> list:
     for d in get_models_dirs():
         if os.path.isdir(d):
             for fname in sorted(os.listdir(d)):
-                if fname.lower().endswith(".gguf") and not _is_slice_file(fname) and not fname.startswith(".aeromesh_"):
+                if fname.lower().endswith(".gguf") and not _is_slice_file(fname) and not is_slice_filename(fname):
                     if fname not in seen:
                         seen.add(fname)
                         models.append(fname)
@@ -3644,6 +3651,9 @@ class ClusterPairingManager:
             "worker_endpoint": _preferred_worker_endpoint(wifi_ip, ts_ip),
             "sync_port": peer_sync_server.port if peer_sync_server.active else DEFAULT_SYNC_PORT,
             "sync_active": peer_sync_server.active,
+            "sync_protocol": SYNC_PROTOCOL_VERSION,
+            "sync_protocol_version": SYNC_PROTOCOL_NUM_VERSION,
+            "sync_transport_scope": peer_sync_server.transport_scope,
             "secret_configured": bool(secret),
             "cluster_fingerprint": fp,
             "protocol": PAIR_PROTOCOL_V2,
@@ -3959,7 +3969,7 @@ async def cluster_pair_remove(request: Request):
 
 
 # ============================================================================
-# AUTOMATIC MULTI-NODE MODEL CHECK & PEER MODEL SYNC (aeromesh-sync-v1)
+# AUTOMATIC MULTI-NODE MODEL CHECK & PEER MODEL SYNC (aeromesh-sync-v2, AEAD)
 # ============================================================================
 def _sync_node_meta() -> dict:
     secret = os.environ.get("AEROMESH_WORKER_SECRET", "").strip()
@@ -3979,8 +3989,8 @@ def _sync_node_meta() -> dict:
 
 peer_sync_server = PeerModelSyncServer(
     get_secret=lambda: os.environ.get("AEROMESH_WORKER_SECRET", "").strip(),
-    get_models_dirs=get_models_dirs,
-    get_primary_dir=get_primary_models_dir,
+    get_models_dirs=lambda: get_models_dirs(),
+    get_primary_dir=lambda: get_primary_models_dir(),
     get_node_meta=_sync_node_meta,
 )
 peer_sync_jobs = PeerSyncJobManager()
@@ -4090,12 +4100,39 @@ async def cluster_models_check(request: Request):
                 "sync_port": int(manifest.get("sync_port") or t["sync_port"]),
                 "status": "online",
                 "error": "",
+                "error_code": "",
                 "rtt_ms": manifest.get("rtt_ms"),
                 "gpu": manifest.get("gpu") or "",
                 "disk_free_bytes": int(manifest.get("disk_free_bytes") or 0),
                 "disk_free_label": str(manifest.get("disk_free_label") or ""),
                 "cluster_fingerprint": str(manifest.get("cluster_fingerprint") or ""),
+                "transport_scope": str(manifest.get("transport_scope") or ""),
+                "protocol_version": int(manifest.get("protocol_version") or SYNC_PROTOCOL_NUM_VERSION),
                 "models": peer_models,
+            }
+        except SyncProtocolError as exc:
+            return {
+                "id": t["id"],
+                "node_name": t["node_name"],
+                "host": t["host"],
+                "worker_endpoint": t["worker_endpoint"],
+                "sync_port": t["sync_port"],
+                "status": "unsupported_sync_protocol",
+                "error_code": "unsupported_sync_protocol",
+                "error": str(exc),
+                "models": [],
+            }
+        except SyncIntegrityError as exc:
+            return {
+                "id": t["id"],
+                "node_name": t["node_name"],
+                "host": t["host"],
+                "worker_endpoint": t["worker_endpoint"],
+                "sync_port": t["sync_port"],
+                "status": "integrity_error",
+                "error_code": "sync_integrity_failed",
+                "error": str(exc),
+                "models": [],
             }
         except PermissionError as exc:
             return {
@@ -4105,6 +4142,7 @@ async def cluster_models_check(request: Request):
                 "worker_endpoint": t["worker_endpoint"],
                 "sync_port": t["sync_port"],
                 "status": "auth_mismatch",
+                "error_code": "sync_auth_failed",
                 "error": str(exc),
                 "models": [],
             }
@@ -4116,6 +4154,7 @@ async def cluster_models_check(request: Request):
                 "worker_endpoint": t["worker_endpoint"],
                 "sync_port": t["sync_port"],
                 "status": "offline",
+                "error_code": getattr(exc, "code", "") or "sync_offline",
                 "error": f"Sync daemon unreachable on {t['host']}:{t['sync_port']} ({exc})",
                 "models": [],
             }
@@ -4124,6 +4163,10 @@ async def cluster_models_check(request: Request):
     report = build_cluster_model_matrix(local_models, peer_checks, target_model=target_model)
     report["sync_port"] = peer_sync_server.port if peer_sync_server.active else DEFAULT_SYNC_PORT
     report["sync_active"] = peer_sync_server.active
+    report["sync_protocol"] = SYNC_PROTOCOL_VERSION
+    report["sync_protocol_version"] = SYNC_PROTOCOL_NUM_VERSION
+    report["sync_transport_scope"] = peer_sync_server.transport_scope
+    report["sync_overlay_only"] = sync_overlay_only_enabled()
     return JSONResponse(status_code=200, content=report)
 
 
@@ -4210,6 +4253,9 @@ async def cluster_models_sync_jobs():
         content={
             "sync_port": peer_sync_server.port if peer_sync_server.active else DEFAULT_SYNC_PORT,
             "sync_active": peer_sync_server.active,
+            "sync_protocol": SYNC_PROTOCOL_VERSION,
+            "sync_protocol_version": SYNC_PROTOCOL_NUM_VERSION,
+            "sync_transport_scope": peer_sync_server.transport_scope,
             "jobs": peer_sync_jobs.list_jobs(),
         },
     )

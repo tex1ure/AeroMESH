@@ -624,5 +624,22 @@ class Lead5PairingPakeRegressionTests(unittest.TestCase):
         self.assertIn("aeromesh-pairing-v2-payload-aead", pake_rs_src)
 
 
+class Lead6ModelSyncAeadRegressionTests(unittest.TestCase):
+    def test_sampled_fingerprint_and_v1_sync_removed(self):
+        from pathlib import Path
+        root = Path(REPO_ROOT)
+        sync_src = (root / "peer_model_sync.py").read_text(encoding="utf-8")
+        app_src = (root / "app.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("aeromesh-gguf-fp-v1:", sync_src)
+        self.assertNotIn("aeromesh-sync-v1", sync_src)
+        self.assertNotIn("aeromesh-sync-v1", app_src)
+        self.assertIn("aeromesh-sync-v2", sync_src)
+        self.assertIn("class EncryptedSyncStream", sync_src)
+        self.assertIn("def compute_file_sha256", sync_src)
+        self.assertIn("async def receive_and_publish_model", sync_src)
+        self.assertIn("is_slice_filename", app_src)
+
+
 if __name__ == "__main__":
     unittest.main()

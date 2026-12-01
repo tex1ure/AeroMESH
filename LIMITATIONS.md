@@ -80,3 +80,4 @@ The deterministic GGUF slicer (`crates/aeromesh-engine/src/gguf_slicer.rs`) targ
 | **Concurrency** | Single active generation | Predictable consumer VRAM | Continuous batching |
 | **Key Rotation Scope** | Supervisor-managed local nodes rotate + revoke live; external peers require re-pairing | No unauthenticated remote process control | Distributed signed revocation gossip |
 | **Pairing Compatibility** | `aeromesh-pair-v2` (SPAKE2-P256) strictly required; `v1` peers rejected | Eliminates offline PIN brute-force on passive wire captures | Update older nodes before pairing |
+| **Model Sync Compatibility** | `aeromesh-sync-v2` (ChaCha20-Poly1305 AEAD + full-file SHA-256) required; `v1` plaintext rejected | Protects transferred weights against mid-stream tampering and sampled-hash blind spots | Update older nodes before model sync |

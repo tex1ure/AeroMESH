@@ -1044,3 +1044,55 @@ def test_cluster_pair_overlay_only_bind_policy(client, monkeypatch):
     bind, scope = gateway_app._resolve_pair_bind_host("0.0.0.0", ts_ip="100.64.12.34")
     assert bind == "100.64.12.34"
     assert scope == "tailscale"
+
+
+def test_cluster_models_check_v2_errors_overlay_policy_and_staging_exclusion(client, monkeypatch, tmp_path):
+    """
+    Gateway /api/cluster/models/check surfaces v2 protocol/auth/integrity errors cleanly,
+    staging `.aeromesh-sync-*.part` files are excluded from listings, and
+    AEROMESH_SYNC_BIND_OVERLAY_ONLY fails closed without Tailscale.
+    """
+    import peer_model_sync as pms
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(exist_ok=True)
+    # Create one staging part file (must NEVER appear in local_llm_models or model manifest)
+    (models_dir / ".aeromesh-sync-deadbeef.part").write_bytes(b"GGUF" + b"\x00" * 100)
+    good_model = models_dir / "Real-Q4_K_M.gguf"
+    good_model.write_bytes(b"GGUF" + (b"\x03\x00\x00\x00") + b"\x01\x00" * 8 + b"\x22" * 64)
+
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", "f" * 64)
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
+    monkeypatch.setattr(gateway_app, "get_primary_models_dir", lambda: str(models_dir))
+
+    # Staging files must be hidden from gateway local model lists
+    assert gateway_app._local_llm_models() == ["Real-Q4_K_M.gguf"]
+
+    async def fake_fetch_manifest(host, port, secret, timeout=3.5):
+        if host == "10.0.0.1":
+            raise pms.SyncProtocolError("Peer running v1")
+        if host == "10.0.0.2":
+            raise pms.SyncIntegrityError("AEAD InvalidTag")
+        raise pms.SyncAuthError("Key mismatch")
+
+    monkeypatch.setattr(gateway_app, "fetch_peer_manifest", fake_fetch_manifest)
+    r = client.post("/api/cluster/models/check", json={"peers": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["sync_protocol_version"] == 2
+    by_host = {p["host"]: p for p in data["peers"]}
+    assert by_host["10.0.0.1"]["error_code"] == "unsupported_sync_protocol"
+    assert by_host["10.0.0.2"]["error_code"] == "sync_integrity_failed"
+    assert by_host["10.0.0.3"]["error_code"] == "sync_auth_failed"
+
+    # Overlay-only sync bind fails closed when Tailscale absent, succeeds when active
+    monkeypatch.setenv("AEROMESH_SYNC_BIND_OVERLAY_ONLY", "1")
+    try:
+        pms.resolve_sync_bind_host("0.0.0.0", ts_ip="Not Connected")
+        assert False, "Expected overlay-only bind to fail closed without Tailscale"
+    except RuntimeError as exc:
+        assert "AEROMESH_SYNC_BIND_OVERLAY_ONLY" in str(exc)
+
+    bind, scope = pms.resolve_sync_bind_host("0.0.0.0", ts_ip="100.64.22.10")
+    assert bind == "100.64.22.10"
+    assert scope == "tailscale"

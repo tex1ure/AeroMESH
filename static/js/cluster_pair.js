@@ -340,6 +340,12 @@
         metaParts.push(`Verified & Synced (${j.total_label || ''})`);
       } else if (j.status === 'queued') {
         metaParts.push('Connecting...');
+      } else if (j.error_code === 'unsupported_sync_protocol') {
+        metaParts.push('Peer is running incompatible v1 sync protocol — upgrade peer node');
+      } else if (j.error_code === 'sync_integrity_failed') {
+        metaParts.push(j.error || 'AEAD / SHA-256 verification failed — partial file discarded');
+      } else if (j.error_code === 'sync_auth_failed') {
+        metaParts.push('Cluster key authentication failed — rotate or re-pair nodes');
       } else {
         metaParts.push(j.error || j.status);
       }
@@ -471,6 +477,12 @@
           if (showInlineChipBtn) {
             inlineBtn = `<button type="button" class="cp-node-chip-btn cp-sync-action-btn" data-direction="pull" data-model="${esc(m.name)}" data-peer-id="${esc(n.peer_id)}" data-peer-host="${esc(n.host)}" data-sync-port="${esc(n.sync_port || 50054)}" data-peer-name="${esc(n.node_name)}">Pull</button>`;
           }
+        } else if (n.state === 'unsupported_sync_protocol') {
+          cls = 'is-mismatch';
+          stLabel = 'Protocol v1 Incompatible';
+        } else if (n.state === 'integrity_error') {
+          cls = 'is-mismatch';
+          stLabel = 'Integrity Failed';
         } else if (n.state === 'auth_mismatch') {
           cls = 'is-mismatch';
           stLabel = 'Key Mismatch';
@@ -876,7 +888,7 @@
         body: JSON.stringify({ id: jobId }),
       });
       if (resp.ok) {
-        showFeedback('Peer model transfer cancelled. Partial progress is kept for resume.', 'info');
+        showFeedback('Peer model transfer cancelled and staging file cleaned up.', 'info');
         await refreshSyncJobs();
       }
     } catch (_) {}

@@ -270,7 +270,7 @@ Or with explicit host and PIN:
 
 ### 7.1 Automatic Multi-Node Model Check & Peer Model Sync (`:50054`)
 
-Every AeroMESH gateway runs an authenticated TCP sync daemon (`aeromesh-sync-v1`, default port `50054`) using mutual challenge-response HMAC-SHA256 derived from `AEROMESH_WORKER_SECRET` to verify exact `.gguf` header + content fingerprints across nodes and stream missing models over LAN or Tailscale (resumable `.aeromesh-sync.part` chunks). Runtime inference remains strictly `0.0 MB` weight transfer.
+Every AeroMESH gateway runs an AEAD-encrypted TCP sync daemon (`aeromesh-sync-v2`, `protocol_version: 2`, default port `50054`; supports `AEROMESH_SYNC_BIND_OVERLAY_ONLY=1` for Tailscale overlay binding). Connections bind `(version=2, op, filename, server_nonce, client_nonce)` into handshake transcript hash `H`, derive HKDF-SHA256 ChaCha20-Poly1305 session keys, verify full-file streaming SHA-256 across the entire `.gguf` (no sampled shortcuts), and atomically publish verified `.aeromesh-sync-<uuid>.part` staging files after an authenticated `COMMIT(FINAL)` frame (`sync_auth_failed`, `sync_integrity_failed`, `unsupported_sync_protocol`). Runtime inference remains strictly `0.0 MB` weight transfer.
 
 | Method | Route | Description |
 |:---|:---|:---|
