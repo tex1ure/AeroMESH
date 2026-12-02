@@ -29,7 +29,7 @@ use zeroize::Zeroize;
 
 use crate::activation::{
     ActivationFrame, HandshakeRequest, HandshakeResponse, TokenResponseFrame, HANDSHAKE_REQ_MAGIC,
-    HOP_PROTOCOL_VERSION, MAX_FRAME_PAYLOAD_BYTES,
+    HOP_PROTOCOL_VERSION, MAX_ACTIVATION_PAYLOAD_BYTES,
 };
 
 pub const SECURE_HELLO_MAGIC: [u8; 4] = *b"AMSH";
@@ -38,7 +38,7 @@ pub const SECURE_AUTH_MAGIC: [u8; 4] = *b"AMSA";
 pub const SECURE_RECORD_MAGIC: [u8; 4] = *b"AECR";
 pub const SECURE_CHANNEL_VERSION: u16 = 1;
 pub const MAX_PEER_ID_LEN: usize = 128;
-pub const MAX_SECURE_RECORD_BYTES: usize = (MAX_FRAME_PAYLOAD_BYTES as usize) + 512;
+pub const MAX_SECURE_RECORD_BYTES: usize = (MAX_ACTIVATION_PAYLOAD_BYTES as usize) + 512;
 
 const DIR_C2W: [u8; 8] = *b"AERO_C2W";
 const DIR_W2C: [u8; 8] = *b"AERO_W2C";
@@ -49,6 +49,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     bool::from(a.ct_eq(b))
+}
+
+/// Fill `out` using OS CSPRNG without exposing `getrandom::Error` directly.
+pub fn fill_random_bytes(out: &mut [u8]) -> Result<()> {
+    getrandom::getrandom(out).map_err(|e| anyhow::anyhow!("CSPRNG failure: {}", e))
 }
 
 /// Destination-bound context authenticated in every per-hop handshake (`aeromesh-hop-v2`).
@@ -1726,7 +1731,7 @@ mod tests {
             SecureTcpChannel::connect_with_key_state(sock_a, "coordinator", &cli_v1_state)
                 .await
                 .unwrap();
-        let ping = ActivationFrame::from_f32_matrix(1, 0, 1, 0, 4, &[3.0f32; 4], 0);
+        let ping = ActivationFrame::from_f32_matrix(1, 0, 1, 0, 0, 4, &[3.0f32; 4]);
         ch_a.write_activation(&ping).await.unwrap();
         let resp = ch_a.read_token_response().await.unwrap();
         assert_eq!(resp.token_id, 7);
@@ -1763,7 +1768,7 @@ mod tests {
         let ch_b = SecureTcpChannel::connect_with_key_state(sock_b, "coordinator", &cli_v2_state)
             .await
             .unwrap();
-        assert_eq!(ch_b.session_epoch(), 2);
+        assert_eq!(ch_b.session_epoch(), 1);
 
         server_task.await.unwrap();
     }

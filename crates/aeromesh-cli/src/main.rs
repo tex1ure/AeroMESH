@@ -1,3 +1,6 @@
+#[allow(dead_code)]
+mod pairing;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;

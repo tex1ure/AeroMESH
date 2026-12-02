@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -315,6 +315,17 @@ pub struct AuthenticatedHopChannel {
     hop_ctx: HopAuthContext,
     responder_peer_id: String,
     transport_scope: &'static str,
+}
+
+impl std::fmt::Debug for AuthenticatedHopChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthenticatedHopChannel")
+            .field("hop_index", &self.hop_ctx.hop_index)
+            .field("responder_peer_id", &self.responder_peer_id)
+            .field("canonical_target_addr", &self.hop_ctx.canonical_target_addr)
+            .field("transport_scope", &self.transport_scope)
+            .finish()
+    }
 }
 
 impl AuthenticatedHopChannel {

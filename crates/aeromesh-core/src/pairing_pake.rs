@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
-use crate::secure_channel::hmac_sha256;
+use crate::secure_channel::{hmac_sha256, SecretBytes};
 
 pub const PAIR_PROTOCOL_V2: &str = "aeromesh-pair-v2";
 pub const PAIR_PROTOCOL_VERSION: u16 = 2;
@@ -521,7 +521,8 @@ impl Scalar {
 
     pub fn random() -> Result<Self> {
         let mut buf = [0u8; 40];
-        getrandom::getrandom(&mut buf).context("getrandom failed generating scalar")?;
+        getrandom::getrandom(&mut buf)
+            .map_err(|e| anyhow::anyhow!("getrandom failed generating scalar: {}", e))?;
         let s = reduce_40bytes_mod_n_minus_1_plus_1(&buf);
         buf.zeroize();
         Ok(s)
@@ -919,7 +920,7 @@ fn derive_session_material(tt: &[u8], session_id: &[u8]) -> Result<DerivedSessio
     aad.extend_from_slice(&tt_hash);
     tt_hash.zeroize();
 
-    let payload_aead_key = SecretBytes::from_slice(&aead_arr);
+    let payload_aead_key = SecretBytes::from_vec(aead_arr.to_vec());
     aead_arr.zeroize();
 
     Ok(DerivedSessionMaterial {
@@ -1006,7 +1007,8 @@ impl Spake2HostSession {
         payload_plaintext: &[u8],
     ) -> Result<HostFinishOutput> {
         let mut nonce = [0u8; 12];
-        getrandom::getrandom(&mut nonce).context("getrandom failed generating AEAD nonce")?;
+        getrandom::getrandom(&mut nonce)
+            .map_err(|e| anyhow::anyhow!("getrandom failed generating AEAD nonce: {}", e))?;
         self.finish_and_seal_with_nonce(
             joiner_id,
             pa_bytes,
@@ -1053,7 +1055,7 @@ impl Spake2HostSession {
             "pairing PIN verification failed"
         );
 
-        let key_slice = mat.payload_aead_key.as_slice();
+        let key_slice = mat.payload_aead_key.as_bytes();
         let mut key_arr = [0u8; 32];
         key_arr.copy_from_slice(key_slice);
         let ciphertext = chacha20_poly1305_seal(&key_arr, &nonce, &mat.aad, payload_plaintext);
@@ -1190,7 +1192,7 @@ impl Spake2JoinerSession {
         let aad = self.aad.as_ref().context("missing AAD")?;
 
         let mut key_arr = [0u8; 32];
-        key_arr.copy_from_slice(aead_key.as_slice());
+        key_arr.copy_from_slice(aead_key.as_bytes());
         let mut nonce_arr = [0u8; 12];
         nonce_arr.copy_from_slice(nonce);
 

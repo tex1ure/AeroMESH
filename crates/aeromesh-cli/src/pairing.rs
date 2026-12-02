@@ -509,7 +509,7 @@ async fn read_bounded_json_line(
     reader: &mut BufReader<tokio::net::tcp::ReadHalf<'_>>,
 ) -> Result<Value, String> {
     let mut line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(8), reader.read_line(&mut line))
+    let n = tokio::time::timeout(Duration::from_secs(20), reader.read_line(&mut line))
         .await
         .map_err(|_| "Timed out waiting for peer message.".to_string())?
         .map_err(|e| format!("Socket read error: {}", e))?;

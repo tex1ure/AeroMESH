@@ -1894,6 +1894,10 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend_from_slice(&HANDSHAKE_REQ_MAGIC);
         stream.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        stream.extend_from_slice(&HOP_PROTOCOL_VERSION.to_be_bytes());
+        stream.extend_from_slice(&1u64.to_be_bytes()); // session_id
+        stream.extend_from_slice(&0u16.to_be_bytes()); // hop_index
+        stream.extend_from_slice(&[1u8; 32]); // initiator_nonce
         stream.extend_from_slice(&[0u8; 32]); // auth_token
         stream.push(0); // stage_index
         stream.push(2); // total_stages
@@ -1901,6 +1905,9 @@ mod tests {
         stream.extend_from_slice(&32u32.to_be_bytes()); // total_layers
         stream.extend_from_slice(&0u32.to_be_bytes()); // worker_layer_start
         stream.extend_from_slice(&16u32.to_be_bytes()); // worker_layer_end
+        stream.extend_from_slice(&0u16.to_be_bytes()); // initiator_peer_id len = 0
+        stream.extend_from_slice(&0u16.to_be_bytes()); // expected_responder_peer_id len = 0
+        stream.extend_from_slice(&0u16.to_be_bytes()); // canonical_target_addr len = 0
         stream.extend_from_slice(&0u16.to_be_bytes()); // downstream_peer len = 0
                                                        // Malicious arch length: 1000 bytes (> MAX_HANDSHAKE_STR_LEN = 512)
         stream.extend_from_slice(&1000u16.to_be_bytes());
@@ -1919,9 +1926,14 @@ mod tests {
         let mut stream = Vec::new();
         stream.extend_from_slice(&HANDSHAKE_RESP_MAGIC);
         stream.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        stream.extend_from_slice(&HOP_PROTOCOL_VERSION.to_be_bytes());
+        stream.extend_from_slice(&[1u8; 32]); // initiator_nonce
+        stream.extend_from_slice(&[2u8; 32]); // responder_nonce
+        stream.extend_from_slice(&[3u8; 32]); // responder_proof
         stream.extend_from_slice(&[0u8; 32]); // auth_token
         stream.push(0); // accepted = false
         stream.extend_from_slice(&0u32.to_be_bytes()); // worker_layer_count
+        stream.extend_from_slice(&0u16.to_be_bytes()); // responder_peer_id len = 0
                                                        // Malicious error string length: 10000 bytes (> MAX_HANDSHAKE_ERR_LEN = 8192)
         stream.extend_from_slice(&10000u16.to_be_bytes());
 

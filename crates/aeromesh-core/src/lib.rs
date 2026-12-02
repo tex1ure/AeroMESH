@@ -14,5 +14,6 @@ pub use pairing_pake::*;
 pub use paths::*;
 pub use secure_channel::*;
 pub use shm::*;
+pub use tailscale::*;
 pub use transport::*;
 pub use types::*;

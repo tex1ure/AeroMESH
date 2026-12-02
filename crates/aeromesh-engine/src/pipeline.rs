@@ -4,16 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, Mutex};
 use tracing::{error, info, warn};
 
 use aeromesh_core::{
-    build_hop_transcript, compute_hop_resp_proof, format_hop_spec, overlay_only_pipeline_enabled,
-    parse_hop_spec, resolve_local_peer_id, verify_hop_init_proof, wait_for_epoch_advance,
-    ActivationDtype, ActivationFrame, AuthenticatedHopChannel, ClusterKeyState, HandshakeRequest,
-    HandshakeResponse, HopAuthContext, PipelineTransport, PipelineTransportFactory, SecretBytes,
-    SecureTcpChannel, SessionLease, ShmPipelineTransport, TokenResponseFrame, FLAG_CLEAR_KV,
-    FLAG_IS_PROMPT, HOP_PROTOCOL_VERSION,
+    build_hop_transcript, compute_hop_resp_proof, constant_time_eq, fill_random_bytes,
+    format_hop_spec, overlay_only_pipeline_enabled, parse_hop_spec, resolve_local_peer_id,
+    verify_hop_init_proof, wait_for_epoch_advance, ActivationDtype, ActivationFrame,
+    AuthenticatedHopChannel, ClusterKeyState, HandshakeRequest, HandshakeResponse, HopAuthContext,
+    PipelineTransport, PipelineTransportFactory, SecretBytes, SecureTcpChannel, SessionLease,
+    ShmPipelineTransport, TokenResponseFrame, FLAG_CLEAR_KV, FLAG_IS_PROMPT,
+    HOP_PROTOCOL_VERSION,
 };
 
 use crate::slice_loader::{
@@ -544,7 +545,7 @@ async fn send_verified_hop_response_and_rekey(
     worker_layer_count: u32,
 ) -> Result<()> {
     let mut responder_nonce = [0u8; 32];
-    getrandom::getrandom(&mut responder_nonce).context("CSPRNG failure generating hop nonce")?;
+    fill_random_bytes(&mut responder_nonce)?;
     let resp_proof = compute_hop_resp_proof(
         active_secret,
         ctx,
@@ -1139,6 +1140,9 @@ impl PipelineCoordinatorClient {
         n_gpu_layers: i32,
         key_state: Arc<ClusterKeyState>,
     ) -> Result<Self> {
+        let path_ref = model_path.as_ref();
+        let loader = GgufSliceLoader::open(path_ref)?;
+        let total_layers = loader.total_layers;
         let local_slice = if let Some(slice) = custom_slice {
             slice
         } else {
@@ -1463,7 +1467,7 @@ impl PipelineCoordinatorClient {
         };
 
         let mut sid_bytes = [0u8; 8];
-        getrandom::getrandom(&mut sid_bytes).context("CSPRNG failure generating hop session_id")?;
+        fill_random_bytes(&mut sid_bytes)?;
         let hop_session_id = u64::from_be_bytes(sid_bytes);
 
         let req = HandshakeRequest {
@@ -2241,7 +2245,7 @@ mod tests_worker_auth {
             canonical_target_addr: req.canonical_target_addr.clone(),
             layer_start: req.worker_layer_start,
             layer_end: req.worker_layer_end,
-            key_epoch: ch.session_epoch(),
+            key_epoch: ch.session_epoch().max(1),
         };
         ensure!(
             verify_hop_init_proof(
@@ -2256,8 +2260,11 @@ mod tests_worker_auth {
         Ok((ch, req, ctx, secret.to_string()))
     }
 
+    static WORKER_AUTH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_pipeline_stage_relay_isolates_hop_tokens_and_avoids_static_digest() {
+        let _env_guard = WORKER_AUTH_ENV_LOCK.lock().await;
         let secret_hop1 = "coordinator-relay-secret-alpha";
         let secret_hop2 = "relay-tail-secret-beta";
 
@@ -2354,6 +2361,7 @@ mod tests_worker_auth {
             let ks_hop2 = Arc::new(ClusterKeyState::new(secret_hop2));
             let mut ds_req = sample_handshake(up_req.stage_index + 1, up_req.total_stages);
             ds_req.hop_index = up_req.hop_index + 1;
+            std::env::set_var("AEROMESH_PEER_ID", "worker-relay");
             let (_ds_ch, _ds_resp) = connect_authenticated_next_hop(
                 &proxy_addr.to_string(),
                 "worker-tail",
@@ -2364,6 +2372,7 @@ mod tests_worker_auth {
             )
             .await
             .unwrap();
+            std::env::remove_var("AEROMESH_PEER_ID");
 
             send_verified_hop_response_and_rekey(
                 &mut up_ch,
@@ -2511,6 +2520,7 @@ mod tests_worker_auth {
 
     #[tokio::test]
     async fn test_relay_rejects_spoofed_reflection_misrouted_and_stale_key_zero_bytes_forwarded() {
+        let _env_guard = WORKER_AUTH_ENV_LOCK.lock().await;
         let secret_v2 = "cluster-key-v2-strong";
         let secret_v1 = "cluster-key-v1-stale";
 
@@ -2679,6 +2689,7 @@ mod tests_worker_auth {
 
     #[tokio::test]
     async fn test_valid_3hop_authenticated_relay_and_mid_relay_key_rotation_teardown() {
+        let _env_guard = WORKER_AUTH_ENV_LOCK.lock().await;
         let secret = "three-hop-shared-cluster-secret";
         let ks_coord = Arc::new(ClusterKeyState::new(secret));
         let ks_mid = Arc::new(ClusterKeyState::new(secret));
@@ -2775,7 +2786,7 @@ mod tests_worker_auth {
                 .await
                 .unwrap();
             assert_eq!(rot.epoch, 2);
-            let frame2 = ActivationFrame::from_f32_matrix(7, 1, 1, 1, 4, &[9.0f32; 4], 0);
+            let frame2 = ActivationFrame::from_f32_matrix(7, 1, 1, 1, 0, 4, &[9.0f32; 4]);
             let send_err = ds_hop.send_activation(&frame2).await.expect_err(
                 "Rotated AuthenticatedHopChannel must refuse subsequent activation writes",
             );
@@ -2799,7 +2810,7 @@ mod tests_worker_auth {
         std::env::remove_var("AEROMESH_PEER_ID");
         assert!(resp0.accepted);
 
-        let f1 = ActivationFrame::from_f32_matrix(7, 0, 1, 0, 4, &[3.0f32; 4], 0);
+        let f1 = ActivationFrame::from_f32_matrix(7, 0, 1, 0, 0, 4, &[3.0f32; 4]);
         hop0.send_activation(&f1).await.unwrap();
         let out_tok = hop0.recv_token_response().await.unwrap();
         assert_eq!(out_tok.token_id, 77);
@@ -2882,7 +2893,7 @@ mod tests_key_rotation {
         let mut ch_a = SecureTcpChannel::connect_with_key_state(sock_a, "coordinator", &cli_v1)
             .await
             .unwrap();
-        let frame = ActivationFrame::from_f32_matrix(9, 0, 1, 0, 4, &[2.5f32; 4], 0);
+        let frame = ActivationFrame::from_f32_matrix(9, 0, 1, 0, 0, 4, &[2.5f32; 4]);
         ch_a.write_activation(&frame).await.unwrap();
         assert_eq!(ch_a.read_token_response().await.unwrap().token_id, 42);
 
