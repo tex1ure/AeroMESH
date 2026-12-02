@@ -245,7 +245,10 @@ async fn discover_workers(port: u16) -> Vec<Value> {
                                     if ip.contains('.') && ip != my_ts {
                                         candidates.insert(
                                             ip.to_string(),
-                                            ("Tailscale Direct WireGuard".to_string(), host.clone()),
+                                            (
+                                                "Tailscale Direct WireGuard".to_string(),
+                                                host.clone(),
+                                            ),
                                         );
                                     }
                                 }
@@ -388,16 +391,66 @@ fn validate_peers_list(raw_peers: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok(String::new());
     }
+    let paired = pairing::load_paired_peers();
+    let overlay_only = aeromesh_core::overlay_only_pipeline_enabled();
+    let local_worker_id = aeromesh_core::resolve_local_peer_id("worker");
     let mut valid = Vec::new();
     for part in trimmed.split(',') {
         let p = part.trim();
         if p.is_empty() {
             continue;
         }
-        let addr: SocketAddr = p
+        let (explicit_id, addr_raw) = match p.split_once('@') {
+            Some((pid, a)) => (Some(pid.trim()), a.trim()),
+            None => (None, p),
+        };
+        let addr: SocketAddr = addr_raw
             .parse()
             .map_err(|_| format!("Invalid peer socket address '{}'. Expected IP:PORT.", p))?;
-        valid.push(addr.to_string());
+        if overlay_only && !aeromesh_core::is_tailscale_overlay_ip(addr.ip()) {
+            return Err(format!(
+                "overlay_policy_violation: Peer '{}' is outside Tailscale overlay while AEROMESH_PIPELINE_OVERLAY_ONLY is enabled.",
+                addr
+            ));
+        }
+        let addr_str = addr.to_string();
+        let peer_id = if addr.ip().is_loopback() {
+            if let Some(pid) = explicit_id {
+                if pid != local_worker_id {
+                    return Err(format!(
+                        "unpaired_peer_mismatch: Peer ID '{}' does not match loopback identity '{}'.",
+                        pid, local_worker_id
+                    ));
+                }
+            }
+            local_worker_id.clone()
+        } else if let Some(reg) = paired
+            .iter()
+            .find(|entry| entry.worker_endpoint == addr_str)
+        {
+            let reg_id = reg.node_name.trim();
+            if reg_id.is_empty() {
+                return Err(format!(
+                    "Paired peer {} is missing a node identity.",
+                    addr_str
+                ));
+            }
+            if let Some(pid) = explicit_id {
+                if pid != reg_id && pid != reg.id {
+                    return Err(format!(
+                        "unpaired_peer_mismatch: Peer ID '{}' does not match paired identity '{}' for {}.",
+                        pid, reg_id, addr_str
+                    ));
+                }
+            }
+            reg_id.to_string()
+        } else {
+            return Err(format!(
+                "unpaired_peer_address: Peer '{}' is not in the paired cluster registry.",
+                addr_str
+            ));
+        };
+        valid.push(aeromesh_core::format_hop_spec(&peer_id, &addr_str));
     }
     Ok(valid.join(","))
 }
@@ -415,8 +468,8 @@ fn spawn_role_process(
     }
 
     let safe_peers = validate_peers_list(peers)?;
-    let model_path = aeromesh_core::resolve_confined_model_path(model)
-        .map_err(|e| e.to_string())?;
+    let model_path =
+        aeromesh_core::resolve_confined_model_path(model).map_err(|e| e.to_string())?;
     let model_arg = model_path.to_string_lossy().to_string();
 
     if !stop_child_runtime(rt) {
@@ -426,7 +479,10 @@ fn spawn_role_process(
     let engine_exe = [
         install_dir.join("aeromesh.exe"),
         install_dir.join("bin").join("aeromesh.exe"),
-        install_dir.join("target").join("release").join("aeromesh.exe"),
+        install_dir
+            .join("target")
+            .join("release")
+            .join("aeromesh.exe"),
     ]
     .into_iter()
     .find(|p| p.is_file())
@@ -454,6 +510,15 @@ fn spawn_role_process(
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.current_dir(data_dir);
     cmd.env("AEROMESH_SUPERVISOR_TOKEN", &supervisor_token);
+    if env::var("AEROMESH_PEER_ID")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        cmd.env(
+            "AEROMESH_PEER_ID",
+            &aeromesh_core::resolve_local_peer_id(role),
+        );
+    }
     if let Some(ref sec) = latest_worker_secret {
         cmd.env("AEROMESH_WORKER_SECRET", sec);
         env::set_var("AEROMESH_WORKER_SECRET", sec);
@@ -468,13 +533,7 @@ fn spawn_role_process(
     }
     if role == "worker" {
         cmd.args([
-            "start",
-            "--role",
-            "worker",
-            "--port",
-            "50052",
-            "--model",
-            &model_arg,
+            "start", "--role", "worker", "--port", "50052", "--model", &model_arg,
         ]);
     } else if role == "coordinator" {
         if safe_peers.is_empty() {
@@ -502,13 +561,7 @@ fn spawn_role_process(
         }
     } else {
         cmd.args([
-            "start",
-            "--role",
-            "all",
-            "--model",
-            &model_arg,
-            "--port",
-            "8080",
+            "start", "--role", "all", "--model", &model_arg, "--port", "8080",
         ]);
     }
 
@@ -628,7 +681,8 @@ async fn get_node_state(State(st): State<Arc<DesktopState>>) -> impl IntoRespons
 
     let (gguf_models, image_models) = list_discovered_models();
 
-    let cluster_fp = pairing::secret_fingerprint(&env::var("AEROMESH_WORKER_SECRET").unwrap_or_default());
+    let cluster_fp =
+        pairing::secret_fingerprint(&env::var("AEROMESH_WORKER_SECRET").unwrap_or_default());
     let paired_peers = pairing::load_paired_peers();
 
     Json(json!({
@@ -689,7 +743,14 @@ async fn post_node_start(
 
     let res = {
         let mut rt = st.runtime.lock().unwrap();
-        spawn_role_process(&st.install_dir, &st.data_dir, &mut rt, &role, &model, &peers)
+        spawn_role_process(
+            &st.install_dir,
+            &st.data_dir,
+            &mut rt,
+            &role,
+            &model,
+            &peers,
+        )
     };
 
     match res {
@@ -763,10 +824,7 @@ async fn backend_http_json(
         .await
         .map_err(|e| e.to_string())?;
     if !payload.is_empty() {
-        stream
-            .write_all(payload)
-            .await
-            .map_err(|e| e.to_string())?;
+        stream.write_all(payload).await.map_err(|e| e.to_string())?;
     }
 
     let mut raw = Vec::new();
@@ -978,11 +1036,9 @@ async fn post_chat_stream(State(st): State<Arc<DesktopState>>, body: Bytes) -> i
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
     tokio::spawn(async move {
-        let conn = tokio::time::timeout(
-            Duration::from_secs(5),
-            TcpStream::connect("127.0.0.1:8080"),
-        )
-        .await;
+        let conn =
+            tokio::time::timeout(Duration::from_secs(5), TcpStream::connect("127.0.0.1:8080"))
+                .await;
         let mut stream = match conn {
             Ok(Ok(s)) => s,
             _ => {
@@ -1155,8 +1211,20 @@ async fn post_image_stream(
         .and_then(|v| v.as_u64())
         .unwrap_or(12)
         .clamp(1, 50) as usize;
-    let width = ((req.get("width").and_then(|v| v.as_u64()).unwrap_or(512).clamp(256, 1024) / 64) * 64) as usize;
-    let height = ((req.get("height").and_then(|v| v.as_u64()).unwrap_or(512).clamp(256, 1024) / 64) * 64) as usize;
+    let width = ((req
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(512)
+        .clamp(256, 1024)
+        / 64)
+        * 64) as usize;
+    let height = ((req
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(512)
+        .clamp(256, 1024)
+        / 64)
+        * 64) as usize;
 
     let install_dir = st.install_dir.clone();
     let api_key = st.api_key.clone();
@@ -1177,7 +1245,10 @@ async fn post_image_stream(
         .await
         {
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                mesh_active = v.get("connected").and_then(|c| c.as_bool()).unwrap_or(false);
+                mesh_active = v
+                    .get("connected")
+                    .and_then(|c| c.as_bool())
+                    .unwrap_or(false);
                 if let Some(t) = v.get("transport").and_then(|t| t.as_str()) {
                     transport = format!("Local sd-cli + LLM Prompt Conditioning ({})", t);
                 }
@@ -1862,7 +1933,9 @@ impl pairing::ManagedWorkerCoordinator for DesktopWorkerCoordinator {
                     method: "failed_revocation".to_string(),
                     revoked_sessions: 0,
                     verified: false,
-                    error: Some("Failed to terminate managed worker holding stale secret".to_string()),
+                    error: Some(
+                        "Failed to terminate managed worker holding stale secret".to_string(),
+                    ),
                 }];
             }
 
@@ -1917,7 +1990,10 @@ fn build_desktop_router(state: Arc<DesktopState>) -> Router {
     let model_hub_router = Router::new()
         .route("/api/models/library", get(model_hub::get_models_library))
         .route("/api/models/paths", post(model_hub::post_model_paths))
-        .route("/api/models/import-path", post(model_hub::post_import_model_path))
+        .route(
+            "/api/models/import-path",
+            post(model_hub::post_import_model_path),
+        )
         .route("/api/models/browse", post(model_hub::post_browse_path))
         .route(
             "/api/models/upload",
@@ -1928,7 +2004,10 @@ fn build_desktop_router(state: Arc<DesktopState>) -> Router {
         .route("/api/models/hf/files", get(model_hub::get_hf_files))
         .route("/api/models/download", post(model_hub::post_start_download))
         .route("/api/models/downloads", get(model_hub::get_downloads))
-        .route("/api/models/download/cancel", post(model_hub::post_cancel_download))
+        .route(
+            "/api/models/download/cancel",
+            post(model_hub::post_cancel_download),
+        )
         .with_state(hub_state);
 
     let pair_state = pairing::PairingState {
@@ -1944,8 +2023,14 @@ fn build_desktop_router(state: Arc<DesktopState>) -> Router {
         .route("/api/cluster/pair/start", post(pairing::post_pair_start))
         .route("/api/cluster/pair/stop", post(pairing::post_pair_stop))
         .route("/api/cluster/pair/join", post(pairing::post_pair_join))
-        .route("/api/cluster/pair/discover", get(pairing::get_pair_discover))
-        .route("/api/cluster/pair/rotate", post(pairing::post_pair_rotate_secret))
+        .route(
+            "/api/cluster/pair/discover",
+            get(pairing::get_pair_discover),
+        )
+        .route(
+            "/api/cluster/pair/rotate",
+            post(pairing::post_pair_rotate_secret),
+        )
         .route("/api/cluster/pair/remove", post(pairing::post_pair_remove))
         .with_state(pair_state);
 
@@ -1975,10 +2060,7 @@ fn build_desktop_router(state: Arc<DesktopState>) -> Router {
             operator_guard_middleware,
         ))
         .layer(cors)
-        .layer(middleware::from_fn_with_state(
-            state,
-            host_guard_middleware,
-        ))
+        .layer(middleware::from_fn_with_state(state, host_guard_middleware))
 }
 
 #[tokio::main]
@@ -2134,7 +2216,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_desktop_root_bootstraps_operator_token_and_framing_headers() {
-        let tmp = std::env::temp_dir().join(format!("aeromesh_desktop_root_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("aeromesh_desktop_root_{}", std::process::id()));
         let state = make_test_state(&tmp);
         let app = build_desktop_router(state);
 
@@ -2205,7 +2288,10 @@ mod tests {
                     .header("x-aeromesh-operator-token", token.as_str())
                     .body(Body::empty())
                     .unwrap();
-                let resp = build_desktop_router(state.clone()).oneshot(req).await.unwrap();
+                let resp = build_desktop_router(state.clone())
+                    .oneshot(req)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     resp.status(),
                     StatusCode::FORBIDDEN,
@@ -2249,8 +2335,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_desktop_allows_bootstrapped_operator_ui_on_trusted_origin() {
-        let tmp =
-            std::env::temp_dir().join(format!("aeromesh_desktop_ok_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("aeromesh_desktop_ok_{}", std::process::id()));
         let state = make_test_state(&tmp);
 
         let root_req = Request::builder()

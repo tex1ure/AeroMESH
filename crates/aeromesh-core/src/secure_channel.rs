@@ -21,13 +21,15 @@ use std::io::Cursor;
 use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Mutex, Notify};
+use zeroize::Zeroize;
 
 use crate::activation::{
     ActivationFrame, HandshakeRequest, HandshakeResponse, TokenResponseFrame, HANDSHAKE_REQ_MAGIC,
-    MAX_FRAME_PAYLOAD_BYTES,
+    HOP_PROTOCOL_VERSION, MAX_FRAME_PAYLOAD_BYTES,
 };
 
 pub const SECURE_HELLO_MAGIC: [u8; 4] = *b"AMSH";
@@ -41,16 +43,128 @@ pub const MAX_SECURE_RECORD_BYTES: usize = (MAX_FRAME_PAYLOAD_BYTES as usize) + 
 const DIR_C2W: [u8; 8] = *b"AERO_C2W";
 const DIR_W2C: [u8; 8] = *b"AERO_W2C";
 
-/// Constant-time slice comparison.
+/// Constant-time slice comparison backed by `subtle::ConstantTimeEq`.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    bool::from(a.ct_eq(b))
+}
+
+/// Destination-bound context authenticated in every per-hop handshake (`aeromesh-hop-v2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HopAuthContext {
+    pub session_id: u64,
+    pub hop_index: u16,
+    pub initiator_peer_id: String,
+    pub expected_responder_peer_id: String,
+    pub canonical_target_addr: String,
+    pub layer_start: u32,
+    pub layer_end: u32,
+    pub key_epoch: u64,
+}
+
+fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+/// Canonical transcript serialization shared by initiator and responder for per-hop proof verification.
+pub fn build_hop_transcript(
+    ctx: &HopAuthContext,
+    amsh_binding: &[u8; 32],
+    initiator_nonce: &[u8; 32],
+    responder_nonce: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        128 + ctx.initiator_peer_id.len()
+            + ctx.expected_responder_peer_id.len()
+            + ctx.canonical_target_addr.len(),
+    );
+    out.extend_from_slice(&HOP_PROTOCOL_VERSION.to_be_bytes());
+    out.extend_from_slice(&ctx.session_id.to_be_bytes());
+    out.extend_from_slice(&ctx.hop_index.to_be_bytes());
+    push_lp(&mut out, ctx.initiator_peer_id.as_bytes());
+    push_lp(&mut out, ctx.expected_responder_peer_id.as_bytes());
+    push_lp(&mut out, ctx.canonical_target_addr.as_bytes());
+    out.extend_from_slice(&ctx.layer_start.to_be_bytes());
+    out.extend_from_slice(&ctx.layer_end.to_be_bytes());
+    out.extend_from_slice(&ctx.key_epoch.to_be_bytes());
+    out.extend_from_slice(amsh_binding);
+    out.extend_from_slice(initiator_nonce);
+    out.extend_from_slice(responder_nonce);
+    out
+}
+
+pub fn compute_hop_init_proof(
+    secret: &str,
+    ctx: &HopAuthContext,
+    amsh_req_bind: &[u8; 32],
+    initiator_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let transcript = build_hop_transcript(ctx, amsh_req_bind, initiator_nonce, &[0u8; 32]);
+    let mut prk_in = Vec::with_capacity(24 + transcript.len());
+    prk_in.extend_from_slice(b"aeromesh-hop-v2-init|");
+    prk_in.extend_from_slice(&transcript);
+    let root = hmac_sha256(secret.trim().as_bytes(), &prk_in);
+    let tag = hmac_sha256(&root, &transcript);
+    prk_in.zeroize();
+    tag
+}
+
+pub fn verify_hop_init_proof(
+    secret: &str,
+    ctx: &HopAuthContext,
+    amsh_req_bind: &[u8; 32],
+    initiator_nonce: &[u8; 32],
+    presented: &[u8; 32],
+) -> bool {
+    if initiator_nonce.iter().all(|&b| b == 0) || presented.iter().all(|&b| b == 0) {
+        return false;
     }
-    diff == 0
+    let expected = compute_hop_init_proof(secret, ctx, amsh_req_bind, initiator_nonce);
+    constant_time_eq(&expected, presented)
+}
+
+pub fn compute_hop_resp_proof(
+    secret: &str,
+    ctx: &HopAuthContext,
+    amsh_resp_bind: &[u8; 32],
+    initiator_nonce: &[u8; 32],
+    responder_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let transcript = build_hop_transcript(ctx, amsh_resp_bind, initiator_nonce, responder_nonce);
+    let mut prk_in = Vec::with_capacity(24 + transcript.len());
+    prk_in.extend_from_slice(b"aeromesh-hop-v2-resp|");
+    prk_in.extend_from_slice(&transcript);
+    let root = hmac_sha256(secret.trim().as_bytes(), &prk_in);
+    let tag = hmac_sha256(&root, &transcript);
+    prk_in.zeroize();
+    tag
+}
+
+pub fn verify_hop_resp_proof(
+    secret: &str,
+    ctx: &HopAuthContext,
+    amsh_resp_bind: &[u8; 32],
+    initiator_nonce: &[u8; 32],
+    responder_nonce: &[u8; 32],
+    presented: &[u8; 32],
+) -> bool {
+    if responder_nonce.iter().all(|&b| b == 0)
+        || presented.iter().all(|&b| b == 0)
+        || constant_time_eq(responder_nonce, initiator_nonce)
+    {
+        return false;
+    }
+    let expected = compute_hop_resp_proof(
+        secret,
+        ctx,
+        amsh_resp_bind,
+        initiator_nonce,
+        responder_nonce,
+    );
+    constant_time_eq(&expected, presented)
 }
 
 /// RFC 2104 HMAC-SHA256.
@@ -199,12 +313,14 @@ fn validate_peer_id(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Resolves the local peer identity sent in the AMSH handshake.
+/// Resolves the local peer identity sent in the AMSH and per-hop v2 handshakes.
 pub fn resolve_local_peer_id(default_role: &str) -> String {
-    if let Ok(explicit) = std::env::var("AEROMESH_NODE_ID") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() && trimmed.len() <= MAX_PEER_ID_LEN {
-            return trimmed.to_string();
+    for var_name in ["AEROMESH_PEER_ID", "AEROMESH_NODE_ID"] {
+        if let Ok(explicit) = std::env::var(var_name) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() && trimmed.len() <= MAX_PEER_ID_LEN {
+                return trimmed.to_string();
+            }
         }
     }
     let host = std::env::var("COMPUTERNAME")
@@ -471,6 +587,14 @@ impl ClusterKeyState {
         Ok((s, guard.epoch))
     }
 
+    pub fn resolve_secret_for_peer(&self, peer_id: &str) -> Result<(String, u64)> {
+        let (default_secret, epoch) = self.snapshot_secret_string()?;
+        let scoped =
+            parse_scoped_peer_secrets(&std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default());
+        let selected = select_secret_for_peer(peer_id, &default_secret, &scoped)?;
+        Ok((selected, epoch))
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.epoch_tx.subscribe()
     }
@@ -601,20 +725,35 @@ impl SecureTcpChannel {
     }
 
     /// Performs the initiator side of AMSH against a live [`ClusterKeyState`],
-    /// binding this channel to the matched key epoch.
+    /// optionally enforcing an explicit allowed remote peer allowlist.
     pub async fn connect_with_key_state(
         stream: TcpStream,
         default_role: &str,
         key_state: &ClusterKeyState,
     ) -> Result<Self> {
+        let env_allowed = resolve_allowed_peer_ids();
+        Self::connect_with_key_state_and_allowed(stream, default_role, key_state, &env_allowed)
+            .await
+    }
+
+    pub async fn connect_with_key_state_and_allowed(
+        stream: TcpStream,
+        default_role: &str,
+        key_state: &ClusterKeyState,
+        allowed_remote_ids: &[String],
+    ) -> Result<Self> {
         let (default_secret, session_epoch) = key_state.snapshot_secret_string()?;
         let local_id = resolve_local_peer_id(default_role);
-        let allowed_ids = resolve_allowed_peer_ids();
         let scoped =
             parse_scoped_peer_secrets(&std::env::var("AEROMESH_PEER_SECRETS").unwrap_or_default());
-        let mut ch =
-            Self::connect_with_config(stream, &default_secret, &local_id, &allowed_ids, &scoped)
-                .await?;
+        let mut ch = Self::connect_with_config(
+            stream,
+            &default_secret,
+            &local_id,
+            allowed_remote_ids,
+            &scoped,
+        )
+        .await?;
         if key_state.epoch() > session_epoch {
             ch.shutdown().await;
             bail!("Cluster key rotated during handshake; aborting stale session");
@@ -1085,7 +1224,48 @@ impl SecureTcpChannel {
         outcome
     }
 
+    /// Derives fresh per-hop directional AEAD keys from a verified `aeromesh-hop-v2`
+    /// handshake transcript and switches subsequent record encryption onto those keys.
+    pub fn rekey_for_hop(&mut self, secret: &str, hop_transcript: &[u8]) {
+        let mut prk_in = Vec::with_capacity(28 + hop_transcript.len());
+        prk_in.extend_from_slice(b"aeromesh-hop-v2-aead-prk|");
+        prk_in.extend_from_slice(hop_transcript);
+        let mut prk = hmac_sha256(secret.trim().as_bytes(), &prk_in);
+        prk_in.zeroize();
+
+        let expand = |label: &[u8]| -> [u8; 32] {
+            let mut msg = Vec::with_capacity(label.len() + hop_transcript.len());
+            msg.extend_from_slice(label);
+            msg.extend_from_slice(hop_transcript);
+            let k = hmac_sha256(&prk, &msg);
+            msg.zeroize();
+            k
+        };
+
+        let c2w_enc = expand(b"hop-c2w-enc|");
+        let c2w_mac = expand(b"hop-c2w-mac|");
+        let w2c_enc = expand(b"hop-w2c-enc|");
+        let w2c_mac = expand(b"hop-w2c-mac|");
+        prk.zeroize();
+
+        if self.send_dir == DIR_C2W {
+            self.send_enc = c2w_enc;
+            self.send_mac = c2w_mac;
+            self.recv_enc = w2c_enc;
+            self.recv_mac = w2c_mac;
+        } else {
+            self.send_enc = w2c_enc;
+            self.send_mac = w2c_mac;
+            self.recv_enc = c2w_enc;
+            self.recv_mac = c2w_mac;
+        }
+    }
+
     pub async fn shutdown(&mut self) {
+        self.send_enc.zeroize();
+        self.send_mac.zeroize();
+        self.recv_enc.zeroize();
+        self.recv_mac.zeroize();
         let _ = self.stream.shutdown().await;
     }
 }
@@ -1233,6 +1413,13 @@ mod tests {
 
         let req = HandshakeRequest {
             version: PROTOCOL_VERSION,
+            hop_protocol_version: HOP_PROTOCOL_VERSION,
+            session_id: 42,
+            hop_index: 0,
+            initiator_peer_id: "coordinator-1".to_string(),
+            expected_responder_peer_id: "worker-1".to_string(),
+            canonical_target_addr: "127.0.0.1:50052".to_string(),
+            initiator_nonce: [9u8; 32],
             auth_token: cli.req_binding_token(),
             stage_index: 1,
             total_stages: 2,
@@ -1401,6 +1588,13 @@ mod tests {
         let static_token: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
         let legacy_req = HandshakeRequest {
             version: PROTOCOL_VERSION,
+            hop_protocol_version: HOP_PROTOCOL_VERSION,
+            session_id: 1,
+            hop_index: 0,
+            initiator_peer_id: "coordinator".to_string(),
+            expected_responder_peer_id: "worker-1".to_string(),
+            canonical_target_addr: "127.0.0.1:50052".to_string(),
+            initiator_nonce: [2u8; 32],
             auth_token: static_token,
             stage_index: 1,
             total_stages: 2,

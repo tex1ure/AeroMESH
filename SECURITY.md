@@ -37,7 +37,7 @@ flowchart TB
     end
 
     subgraph T3["Tier 3 · Worker Mesh (0.0.0.0:50052)"]
-        WORK["Protocol v4 Pinning · SHA-256 Handshake<br/>128 MB Frame Cap · S*d Overflow Checks<br/>Win32 Job Object VRAM Reclamation"]
+        WORK["Protocol v4 + aeromesh-hop-v2 · AuthenticatedHopChannel<br/>AMSH + ChaCha20-Poly1305 AEAD · Epoch Revocation<br/>128 MB Frame Cap · S*d Overflow Checks<br/>Win32 Job Object VRAM Reclamation"]
     end
 
     UI -->|"HTTP / SSE (Loopback)"| GW
@@ -54,7 +54,7 @@ flowchart TB
 |:---|:---|:---|:---|:---|
 | **Web Gateway** | `127.0.0.1:7860` | HTTP / SSE | Loopback allowlist or `AEROMESH_GATEWAY_API_KEY` | Loopback only |
 | **Coordinator API** | `127.0.0.1:8080` | HTTP / JSON | Constant-time Bearer (`AEROMESH_API_KEY`) | Loopback or private Tailnet |
-| **Worker Mesh** | `0.0.0.0:50052` | Binary TCP (`AERO`) | SHA-256 handshake (`AEROMESH_WORKER_SECRET`) | LAN / Tailscale ACLs only |
+| **Worker Mesh** | `0.0.0.0:50052` | Binary TCP (`AERO` v4 + `aeromesh-hop-v2`) | AMSH mutual handshake + destination-bound hop proofs & per-hop AEAD (`AEROMESH_WORKER_SECRET`) | LAN / Tailscale ACLs (`AEROMESH_PIPELINE_OVERLAY_ONLY=1` for Tailnet-only) |
 | **Pairing Listener** | `0.0.0.0:50053` *(off by default; `AEROMESH_PAIRING_BIND_OVERLAY_ONLY` restricts to Tailscale IP)* | `aeromesh-pair-v2` (JSON over TCP) | 6-digit single-use PIN (RFC 9382 SPAKE2-P256 + ChaCha20-Poly1305) | Ephemeral (max 3 min, single-use while hosting) |
 | **Peer Model Sync** | `0.0.0.0:50054` *(or Tailscale overlay IP via `AEROMESH_SYNC_BIND_OVERLAY_ONLY=1`)* | `aeromesh-sync-v2` (HKDF + ChaCha20-Poly1305 AEAD TCP) | Mutual transcript-bound HMAC-SHA256 + per-session AEAD (`AEROMESH_WORKER_SECRET`) | LAN / Tailscale ACLs only |
 
@@ -71,9 +71,13 @@ flowchart TB
 - **Constant-time Bearer check:** All routes except `GET /health` verify `AEROMESH_API_KEY` using `constant_time_eq_str`. If the key is missing from the environment, protected routes fail closed.
 - **Rate limiting:** Separate token buckets cap `/health` at 60 req/min and completions at 15 req/min, returning OpenAI-format `429` responses.
 
-### Worker P2P Mesh (`crates/aeromesh-core/src/activation.rs` :50052)
-- **Protocol pinning:** Connections below Protocol Version 4 are rejected immediately.
-- **Mutual handshake:** Nodes hash `AEROMESH_WORKER_SECRET` with SHA-256 into a 32-byte token verified in constant time. Mismatched handshakes drop the TCP socket immediately.
+### Worker P2P Mesh (`crates/aeromesh-core/src/activation.rs`, `secure_channel.rs`, `transport.rs` :50052)
+- **Protocol pinning:** Connections below Protocol Version 4 or `hop_protocol_version != 2` are rejected immediately.
+- **AMSH + Per-Hop Peer Authentication (`aeromesh-hop-v2`):** Every coordinator-to-worker (`hop_index == 0`) and intermediate worker-to-worker (`hop_index >= 1`) connection passes through the unified `AuthenticatedHopChannel` path (`connect_authenticated_next_hop`):
+  - The transport establishes a mutually authenticated, ChaCha20-Poly1305 encrypted `SecureTcpChannel` (`ClusterKeyState` epoch-bound), optionally filtering allowed upstream `peer_id`s.
+  - Both peers bind `HopAuthContext` (`session_id`, `hop_index`, `initiator_peer_id`, `expected_responder_peer_id`, `canonical_target_addr`, `layer_range`, `key_epoch`) into domain-separated proofs (`aeromesh-hop-v2-init|` and `aeromesh-hop-v2-resp|`) verified in constant time (`subtle::ConstantTimeEq`), defeating missing, spoofed, reflected, or misrouted hop tokens before any activation tensor bytes are emitted (failing closed with `downstream_peer_auth_failed`).
+  - Verified handshakes rekey the `AuthenticatedHopChannel` with directional per-hop AEAD keys (`rekey_for_hop`) and subscribe the channel to `ClusterKeyState` epoch rotation for immediate revocation.
+- **Coordinator-controlled paired-peer addressing & overlay policy:** Control planes (`app.py`, `aeromesh-cli`, `aeromesh_desktop.rs`) resolve downstream hops as `<peer_id>@<ip:port>` from `paired_peers.json` (plus loopback local tests), rejecting unpaired arbitrary IPs (`unpaired_peer_address`) or `(peer_id, addr)` mismatches (`unpaired_peer_mismatch`). Setting `AEROMESH_PIPELINE_OVERLAY_ONLY=1` enforces Tailscale overlay IPs (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and rejects LAN/loopback hops (`overlay_policy_violation`).
 
 ---
 

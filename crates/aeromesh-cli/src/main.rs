@@ -620,31 +620,20 @@ async fn main() -> Result<()> {
                 None
             };
 
-            let peer_list: Vec<String> = peers
-                .as_ref()
-                .map(|p| {
-                    p.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let worker_addrs: Vec<SocketAddr> = peer_list
-                .iter()
-                .filter_map(|p| p.parse::<SocketAddr>().ok())
-                .collect();
+            let (worker_addrs, worker_peer_ids) = parse_cli_peer_hops(peers.as_ref())?;
 
             let model_name = model_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "aeromesh-model".to_string());
 
-            let client = PipelineCoordinatorClient::new(
+            let client = PipelineCoordinatorClient::new_with_hops_and_key_state(
                 &model_path,
                 worker_addrs,
+                worker_peer_ids,
                 custom_slice,
                 resolved_ngl,
+                std::sync::Arc::new(aeromesh_core::ClusterKeyState::from_env()),
             )?;
             let server = PipelineHttpServer::new(client, model_name);
             server.run(&host, port).await?;
@@ -684,7 +673,8 @@ async fn main() -> Result<()> {
                         "🚀 Starting AeroMesh Zero-Weight Worker Node on port {} (ngl={})...",
                         bind_port, resolved_ngl
                     );
-                    let service = PipelineWorkerService::new(&model_path, slice_config, resolved_ngl)?;
+                    let service =
+                        PipelineWorkerService::new(&model_path, slice_config, resolved_ngl)?;
                     service.run_server("0.0.0.0", bind_port).await?;
                 }
                 "coordinator" => {
@@ -695,20 +685,7 @@ async fn main() -> Result<()> {
                         None
                     };
 
-                    let peer_list: Vec<String> = peers
-                        .as_ref()
-                        .map(|p| {
-                            p.split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let worker_addrs: Vec<SocketAddr> = peer_list
-                        .iter()
-                        .filter_map(|p| p.parse::<SocketAddr>().ok())
-                        .collect();
+                    let (worker_addrs, worker_peer_ids) = parse_cli_peer_hops(peers.as_ref())?;
 
                     let model_name = model_path
                         .file_name()
@@ -719,11 +696,13 @@ async fn main() -> Result<()> {
                         "🚀 Starting AeroMesh Zero-Weight Coordinator & API Server on {}:{} (ngl={})...",
                         bind, api_port, resolved_ngl
                     );
-                    let client = PipelineCoordinatorClient::new(
+                    let client = PipelineCoordinatorClient::new_with_hops_and_key_state(
                         &model_path,
                         worker_addrs,
+                        worker_peer_ids,
                         slice_config,
                         resolved_ngl,
+                        std::sync::Arc::new(aeromesh_core::ClusterKeyState::from_env()),
                     )?;
                     let server = PipelineHttpServer::new(client, model_name);
                     server.run(&bind, api_port).await?;
@@ -808,8 +787,7 @@ async fn main() -> Result<()> {
                     if worker_ready {
                         info!(
                             elapsed_ms = wait_start.elapsed().as_millis(),
-                            "Local Stage 2 worker is listening on {}",
-                            worker_addr
+                            "Local Stage 2 worker is listening on {}", worker_addr
                         );
                     } else {
                         warn!(
@@ -823,9 +801,11 @@ async fn main() -> Result<()> {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| "aeromesh-model".to_string());
 
-                    let client = PipelineCoordinatorClient::new_with_key_state(
+                    let local_worker_id = aeromesh_core::resolve_local_peer_id("worker");
+                    let client = PipelineCoordinatorClient::new_with_hops_and_key_state(
                         &model_path,
                         vec![worker_addr],
+                        vec![local_worker_id],
                         Some(coord_slice),
                         coord_ngl,
                         shared_key_state,
@@ -1141,6 +1121,85 @@ fn resolve_worker_bind_addr(
         }
     }
     (base_host, port)
+}
+
+fn parse_cli_peer_hops(peers: Option<&String>) -> Result<(Vec<SocketAddr>, Vec<String>)> {
+    let raw = match peers {
+        Some(p) if !p.trim().is_empty() => p.trim(),
+        _ => return Ok((Vec::new(), Vec::new())),
+    };
+    let paired = pairing::load_paired_peers();
+    let overlay_only = aeromesh_core::overlay_only_pipeline_enabled();
+    let mut addrs = Vec::new();
+    let mut ids = Vec::new();
+
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (explicit_id, addr_str) = match entry.split_once('@') {
+            Some((pid, a)) => (Some(pid.trim()), a.trim()),
+            None => (None, entry),
+        };
+        let addr: SocketAddr = addr_str.parse().with_context(|| {
+            format!(
+                "Invalid peer address '{}' (expected <ip:port> or <peer_id>@<ip:port>)",
+                entry
+            )
+        })?;
+        if overlay_only && !aeromesh_core::is_tailscale_overlay_ip(addr.ip()) {
+            anyhow::bail!(
+                "overlay_policy_violation: peer {} is outside Tailscale overlay while AEROMESH_PIPELINE_OVERLAY_ONLY is enabled",
+                addr
+            );
+        }
+
+        let matched = paired
+            .iter()
+            .find(|p| p.worker_endpoint.eq_ignore_ascii_case(&addr.to_string()));
+        let resolved_id = if addr.ip().is_loopback() {
+            let local_id = aeromesh_core::resolve_local_peer_id("worker");
+            if let Some(pid) = explicit_id {
+                anyhow::ensure!(
+                    pid == local_id,
+                    "unpaired_peer_mismatch: explicit peer_id '{}' does not match loopback identity '{}'",
+                    pid,
+                    local_id
+                );
+            }
+            local_id
+        } else if let Some(p) = matched {
+            let reg_id = p.node_name.trim();
+            anyhow::ensure!(
+                !reg_id.is_empty(),
+                "unpaired_peer_address: paired peer {} has empty node_name",
+                addr
+            );
+            if let Some(pid) = explicit_id {
+                anyhow::ensure!(
+                    pid == reg_id || pid == p.id,
+                    "unpaired_peer_mismatch: explicit peer_id '{}' does not match paired identity '{}' for {}",
+                    pid,
+                    reg_id,
+                    addr
+                );
+            }
+            reg_id.to_string()
+        } else if let Some(pid) = explicit_id {
+            anyhow::ensure!(
+                !pid.is_empty(),
+                "unpaired_peer_address: empty peer_id for {}",
+                addr
+            );
+            pid.to_string()
+        } else {
+            anyhow::bail!(
+                "unpaired_peer_address: peer {} is not in the paired cluster registry (pair first or pass explicit <peer_id>@<ip:port>)",
+                addr
+            );
+        };
+
+        addrs.push(addr);
+        ids.push(resolved_id);
+    }
+    Ok((addrs, ids))
 }
 
 #[cfg(test)]

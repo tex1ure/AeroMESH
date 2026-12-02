@@ -641,5 +641,53 @@ class Lead6ModelSyncAeadRegressionTests(unittest.TestCase):
         self.assertIn("is_slice_filename", app_src)
 
 
+class Lead7RelayHopAuthRegressionTests(unittest.TestCase):
+    def test_hop_v2_authenticated_channel_and_unified_pipeline_wiring(self):
+        from pathlib import Path
+        root = Path(REPO_ROOT)
+        activation_rs = (root / "crates" / "aeromesh-core" / "src" / "activation.rs").read_text(encoding="utf-8")
+        secure_rs = (root / "crates" / "aeromesh-core" / "src" / "secure_channel.rs").read_text(encoding="utf-8")
+        transport_rs = (root / "crates" / "aeromesh-core" / "src" / "transport.rs").read_text(encoding="utf-8")
+        tailscale_rs = (root / "crates" / "aeromesh-core" / "src" / "tailscale.rs").read_text(encoding="utf-8")
+        pipeline_rs = (root / "crates" / "aeromesh-engine" / "src" / "pipeline.rs").read_text(encoding="utf-8")
+        desktop_rs = (root / "crates" / "aeromesh-cli" / "src" / "bin" / "aeromesh_desktop.rs").read_text(encoding="utf-8")
+        cli_rs = (root / "crates" / "aeromesh-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+
+        # Protocol schema & strict <peer_id>@<ip:port> parser
+        self.assertIn("HOP_PROTOCOL_VERSION", activation_rs)
+        self.assertIn("pub fn parse_hop_spec", activation_rs)
+        self.assertIn("pub fn format_hop_spec", activation_rs)
+        self.assertIn("expected_responder_peer_id", activation_rs)
+        self.assertIn("responder_proof", activation_rs)
+
+        # Destination-bound HMAC proofs with role domain separation + constant-time eq + per-hop rekey
+        self.assertIn("struct HopAuthContext", secure_rs)
+        self.assertIn("aeromesh-hop-v2-init|", secure_rs)
+        self.assertIn("aeromesh-hop-v2-resp|", secure_rs)
+        self.assertIn("ConstantTimeEq", secure_rs)
+        self.assertIn("fn rekey_for_hop", secure_rs)
+
+        # Sealed AuthenticatedHopChannel & Tailscale overlay validation
+        self.assertIn("pub struct AuthenticatedHopChannel", transport_rs)
+        self.assertIn("pub async fn establish_verified", transport_rs)
+        self.assertIn("Hop(AuthenticatedHopChannel)", transport_rs)
+        self.assertIn("pub async fn resolve_and_validate_hop_addr", tailscale_rs)
+        self.assertIn("AEROMESH_PIPELINE_OVERLAY_ONLY", tailscale_rs)
+
+        # Unified pipeline helper for coordinator + intermediate relays, zero raw SecureTcpChannel relay field
+        self.assertIn("async fn connect_authenticated_next_hop", pipeline_rs)
+        self.assertGreaterEqual(pipeline_rs.count("connect_authenticated_next_hop("), 3)
+        self.assertIn("downstream_peer_auth_failed", pipeline_rs)
+        self.assertIn("Option<AuthenticatedHopChannel>", pipeline_rs)
+        self.assertNotIn("downstream_channel: Option<SecureTcpChannel>", pipeline_rs)
+        self.assertIn("test_relay_rejects_spoofed_reflection_misrouted_and_stale_key_zero_bytes_forwarded", pipeline_rs)
+        self.assertIn("test_valid_3hop_authenticated_relay_and_mid_relay_key_rotation_teardown", pipeline_rs)
+
+        # Control-plane provenance wiring in Rust CLI & Desktop
+        self.assertIn("parse_cli_peer_hops", cli_rs)
+        self.assertIn("load_paired_peers", desktop_rs)
+        self.assertIn("AEROMESH_PEER_ID", desktop_rs)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ pub const TOKEN_RESP_MAGIC: [u8; 4] = *b"ATOK";
 pub const HANDSHAKE_REQ_MAGIC: [u8; 4] = *b"AHSK";
 pub const HANDSHAKE_RESP_MAGIC: [u8; 4] = *b"AHSR";
 pub const PROTOCOL_VERSION: u16 = 4;
+pub const HOP_PROTOCOL_VERSION: u16 = 2;
 
 // Hard Resource Ceilings to Prevent Unbounded Network Memory Allocations & DoS
 pub const MAX_ACTIVATION_PAYLOAD_BYTES: u32 = 128 * 1024 * 1024; // 128 MB max per activation frame
@@ -1013,10 +1014,47 @@ impl TokenResponseFrame {
     }
 }
 
-/// Initial Handshake Request sent from Coordinator to Worker to verify matching tensor shapes, layer slices, and chain topology.
+/// Formats a bound pipeline hop entry (`<peer_id>@<addr>`).
+pub fn format_hop_spec(peer_id: &str, addr: &str) -> String {
+    format!("{}@{}", peer_id.trim(), addr.trim())
+}
+
+/// Parses a bound pipeline hop entry (`<peer_id>@<ip:port>`), rejecting bare unattributed addresses.
+pub fn parse_hop_spec(entry: &str) -> Result<(&str, &str)> {
+    let trimmed = entry.trim();
+    let (peer_id, addr) = trimmed.split_once('@').ok_or_else(|| {
+        anyhow::anyhow!(
+            "Missing expected_responder_peer_id in hop specification '{}' (expected <peer_id>@<ip:port>)",
+            trimmed
+        )
+    })?;
+    let clean_id = peer_id.trim();
+    let clean_addr = addr.trim();
+    ensure!(
+        !clean_id.is_empty(),
+        "expected_responder_peer_id in hop specification '{}' must not be empty",
+        trimmed
+    );
+    ensure!(
+        !clean_addr.is_empty(),
+        "next_hop_addr in hop specification '{}' must not be empty",
+        trimmed
+    );
+    Ok((clean_id, clean_addr))
+}
+
+/// Initial Handshake Request sent across each pipeline hop to bind stage topology,
+/// expected downstream identity, nonces, and mutual cryptographic proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeRequest {
     pub version: u16,
+    pub hop_protocol_version: u16,
+    pub session_id: u64,
+    pub hop_index: u16,
+    pub initiator_peer_id: String,
+    pub expected_responder_peer_id: String,
+    pub canonical_target_addr: String,
+    pub initiator_nonce: [u8; 32],
     pub auth_token: [u8; 32],
     pub stage_index: u8,
     pub total_stages: u8,
@@ -1030,33 +1068,49 @@ pub struct HandshakeRequest {
 }
 
 impl HandshakeRequest {
+    fn encode_str(buf: &mut BytesMut, label: &str, val: &str) {
+        let bytes = val.as_bytes();
+        assert!(
+            bytes.len() <= MAX_HANDSHAKE_STR_LEN,
+            "{} length {} exceeds limit {}",
+            label,
+            bytes.len(),
+            MAX_HANDSHAKE_STR_LEN
+        );
+        buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(bytes);
+    }
+
+    async fn decode_str<R: AsyncReadExt + Unpin>(reader: &mut R, label: &str) -> Result<String> {
+        let len = reader.read_u16().await? as usize;
+        ensure!(
+            len <= MAX_HANDSHAKE_STR_LEN,
+            "Handshake {} string length ({}) exceeds limit ({} bytes)",
+            label,
+            len,
+            MAX_HANDSHAKE_STR_LEN
+        );
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+        Ok(String::from_utf8(buf)?)
+    }
+
     pub fn encode(&self) -> Bytes {
-        let arch_bytes = self.model_architecture.as_bytes();
-        let csum_bytes = self.checksum_prefix.as_bytes();
-        let peer_bytes = self.downstream_peer.as_bytes();
-        assert!(
-            peer_bytes.len() <= MAX_HANDSHAKE_STR_LEN,
-            "downstream_peer length {} exceeds limit {}",
-            peer_bytes.len(),
-            MAX_HANDSHAKE_STR_LEN
+        let mut buf = BytesMut::with_capacity(
+            160 + self.downstream_peer.len()
+                + self.model_architecture.len()
+                + self.checksum_prefix.len()
+                + self.initiator_peer_id.len()
+                + self.expected_responder_peer_id.len()
+                + self.canonical_target_addr.len(),
         );
-        assert!(
-            arch_bytes.len() <= MAX_HANDSHAKE_STR_LEN,
-            "model_architecture length {} exceeds limit {}",
-            arch_bytes.len(),
-            MAX_HANDSHAKE_STR_LEN
-        );
-        assert!(
-            csum_bytes.len() <= MAX_HANDSHAKE_STR_LEN,
-            "checksum_prefix length {} exceeds limit {}",
-            csum_bytes.len(),
-            MAX_HANDSHAKE_STR_LEN
-        );
-        let mut buf =
-            BytesMut::with_capacity(64 + arch_bytes.len() + csum_bytes.len() + peer_bytes.len());
 
         buf.extend_from_slice(&HANDSHAKE_REQ_MAGIC);
         buf.extend_from_slice(&self.version.to_be_bytes());
+        buf.extend_from_slice(&self.hop_protocol_version.to_be_bytes());
+        buf.extend_from_slice(&self.session_id.to_be_bytes());
+        buf.extend_from_slice(&self.hop_index.to_be_bytes());
+        buf.extend_from_slice(&self.initiator_nonce);
         buf.extend_from_slice(&self.auth_token);
         buf.extend_from_slice(&[self.stage_index]);
         buf.extend_from_slice(&[self.total_stages]);
@@ -1065,14 +1119,20 @@ impl HandshakeRequest {
         buf.extend_from_slice(&self.worker_layer_start.to_be_bytes());
         buf.extend_from_slice(&self.worker_layer_end.to_be_bytes());
 
-        buf.extend_from_slice(&(peer_bytes.len() as u16).to_be_bytes());
-        buf.extend_from_slice(peer_bytes);
-
-        buf.extend_from_slice(&(arch_bytes.len() as u16).to_be_bytes());
-        buf.extend_from_slice(arch_bytes);
-
-        buf.extend_from_slice(&(csum_bytes.len() as u16).to_be_bytes());
-        buf.extend_from_slice(csum_bytes);
+        Self::encode_str(&mut buf, "initiator_peer_id", &self.initiator_peer_id);
+        Self::encode_str(
+            &mut buf,
+            "expected_responder_peer_id",
+            &self.expected_responder_peer_id,
+        );
+        Self::encode_str(
+            &mut buf,
+            "canonical_target_addr",
+            &self.canonical_target_addr,
+        );
+        Self::encode_str(&mut buf, "downstream_peer", &self.downstream_peer);
+        Self::encode_str(&mut buf, "model_architecture", &self.model_architecture);
+        Self::encode_str(&mut buf, "checksum_prefix", &self.checksum_prefix);
 
         buf.freeze()
     }
@@ -1096,6 +1156,20 @@ impl HandshakeRequest {
             version
         );
 
+        let hop_protocol_version = reader.read_u16().await?;
+        ensure!(
+            hop_protocol_version == HOP_PROTOCOL_VERSION,
+            "unsupported_hop_protocol: expected hop_protocol_version {}, got {}",
+            HOP_PROTOCOL_VERSION,
+            hop_protocol_version
+        );
+
+        let session_id = reader.read_u64().await?;
+        let hop_index = reader.read_u16().await?;
+
+        let mut initiator_nonce = [0u8; 32];
+        reader.read_exact(&mut initiator_nonce).await?;
+
         let mut auth_token = [0u8; 32];
         reader.read_exact(&mut auth_token).await?;
 
@@ -1107,38 +1181,13 @@ impl HandshakeRequest {
         let worker_layer_start = reader.read_u32().await?;
         let worker_layer_end = reader.read_u32().await?;
 
-        let peer_len = reader.read_u16().await? as usize;
-        ensure!(
-            peer_len <= MAX_HANDSHAKE_STR_LEN,
-            "Handshake downstream peer string length ({}) exceeds limit ({} bytes)",
-            peer_len,
-            MAX_HANDSHAKE_STR_LEN
-        );
-        let mut peer_buf = vec![0u8; peer_len];
-        reader.read_exact(&mut peer_buf).await?;
-        let downstream_peer = String::from_utf8(peer_buf)?;
-
-        let arch_len = reader.read_u16().await? as usize;
-        ensure!(
-            arch_len <= MAX_HANDSHAKE_STR_LEN,
-            "Handshake architecture string length ({}) exceeds limit ({} bytes)",
-            arch_len,
-            MAX_HANDSHAKE_STR_LEN
-        );
-        let mut arch_buf = vec![0u8; arch_len];
-        reader.read_exact(&mut arch_buf).await?;
-        let model_architecture = String::from_utf8(arch_buf)?;
-
-        let csum_len = reader.read_u16().await? as usize;
-        ensure!(
-            csum_len <= MAX_HANDSHAKE_STR_LEN,
-            "Handshake checksum string length ({}) exceeds limit ({} bytes)",
-            csum_len,
-            MAX_HANDSHAKE_STR_LEN
-        );
-        let mut csum_buf = vec![0u8; csum_len];
-        reader.read_exact(&mut csum_buf).await?;
-        let checksum_prefix = String::from_utf8(csum_buf)?;
+        let initiator_peer_id = Self::decode_str(reader, "initiator_peer_id").await?;
+        let expected_responder_peer_id =
+            Self::decode_str(reader, "expected_responder_peer_id").await?;
+        let canonical_target_addr = Self::decode_str(reader, "canonical_target_addr").await?;
+        let downstream_peer = Self::decode_str(reader, "downstream peer").await?;
+        let model_architecture = Self::decode_str(reader, "architecture").await?;
+        let checksum_prefix = Self::decode_str(reader, "checksum").await?;
 
         ensure!(
             total_stages >= 2,
@@ -1154,6 +1203,13 @@ impl HandshakeRequest {
 
         Ok(Self {
             version,
+            hop_protocol_version,
+            session_id,
+            hop_index,
+            initiator_peer_id,
+            expected_responder_peer_id,
+            canonical_target_addr,
+            initiator_nonce,
             auth_token,
             stage_index,
             total_stages,
@@ -1168,10 +1224,15 @@ impl HandshakeRequest {
     }
 }
 
-/// Handshake Response returned from Worker to Coordinator.
+/// Handshake Response returned from Worker to Initiator (Coordinator or Upstream Relay).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeResponse {
     pub version: u16,
+    pub hop_protocol_version: u16,
+    pub responder_peer_id: String,
+    pub initiator_nonce: [u8; 32],
+    pub responder_nonce: [u8; 32],
+    pub responder_proof: [u8; 32],
     pub auth_token: [u8; 32],
     pub accepted: bool,
     pub worker_layer_count: u32,
@@ -1186,6 +1247,33 @@ impl HandshakeResponse {
     pub fn ok_with_layers(auth_token: [u8; 32], worker_layer_count: u32) -> Self {
         Self {
             version: PROTOCOL_VERSION,
+            hop_protocol_version: HOP_PROTOCOL_VERSION,
+            responder_peer_id: String::new(),
+            initiator_nonce: [0u8; 32],
+            responder_nonce: [0u8; 32],
+            responder_proof: auth_token,
+            auth_token,
+            accepted: true,
+            worker_layer_count,
+            error_message: String::new(),
+        }
+    }
+
+    pub fn ok_hop(
+        responder_peer_id: impl Into<String>,
+        initiator_nonce: [u8; 32],
+        responder_nonce: [u8; 32],
+        responder_proof: [u8; 32],
+        auth_token: [u8; 32],
+        worker_layer_count: u32,
+    ) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            hop_protocol_version: HOP_PROTOCOL_VERSION,
+            responder_peer_id: responder_peer_id.into(),
+            initiator_nonce,
+            responder_nonce,
+            responder_proof,
             auth_token,
             accepted: true,
             worker_layer_count,
@@ -1196,6 +1284,11 @@ impl HandshakeResponse {
     pub fn reject(error_message: impl Into<String>) -> Self {
         Self {
             version: PROTOCOL_VERSION,
+            hop_protocol_version: HOP_PROTOCOL_VERSION,
+            responder_peer_id: String::new(),
+            initiator_nonce: [0u8; 32],
+            responder_nonce: [0u8; 32],
+            responder_proof: [0u8; 32],
             auth_token: [0u8; 32],
             accepted: false,
             worker_layer_count: 0,
@@ -1204,14 +1297,34 @@ impl HandshakeResponse {
     }
 
     pub fn encode(&self) -> Bytes {
+        let id_bytes = self.responder_peer_id.as_bytes();
         let err_bytes = self.error_message.as_bytes();
-        let mut buf = BytesMut::with_capacity(48 + err_bytes.len());
+        assert!(
+            id_bytes.len() <= MAX_HANDSHAKE_STR_LEN,
+            "responder_peer_id length {} exceeds limit {}",
+            id_bytes.len(),
+            MAX_HANDSHAKE_STR_LEN
+        );
+        assert!(
+            err_bytes.len() <= MAX_HANDSHAKE_ERR_LEN,
+            "error_message length {} exceeds limit {}",
+            err_bytes.len(),
+            MAX_HANDSHAKE_ERR_LEN
+        );
+        let mut buf = BytesMut::with_capacity(144 + id_bytes.len() + err_bytes.len());
 
         buf.extend_from_slice(&HANDSHAKE_RESP_MAGIC);
         buf.extend_from_slice(&self.version.to_be_bytes());
+        buf.extend_from_slice(&self.hop_protocol_version.to_be_bytes());
+        buf.extend_from_slice(&self.initiator_nonce);
+        buf.extend_from_slice(&self.responder_nonce);
+        buf.extend_from_slice(&self.responder_proof);
         buf.extend_from_slice(&self.auth_token);
         buf.extend_from_slice(&[if self.accepted { 1 } else { 0 }]);
         buf.extend_from_slice(&self.worker_layer_count.to_be_bytes());
+
+        buf.extend_from_slice(&(id_bytes.len() as u16).to_be_bytes());
+        buf.extend_from_slice(id_bytes);
 
         buf.extend_from_slice(&(err_bytes.len() as u16).to_be_bytes());
         buf.extend_from_slice(err_bytes);
@@ -1238,11 +1351,39 @@ impl HandshakeResponse {
             version
         );
 
+        let hop_protocol_version = reader.read_u16().await?;
+        ensure!(
+            hop_protocol_version == HOP_PROTOCOL_VERSION,
+            "unsupported_hop_protocol: expected response hop_protocol_version {}, got {}",
+            HOP_PROTOCOL_VERSION,
+            hop_protocol_version
+        );
+
+        let mut initiator_nonce = [0u8; 32];
+        reader.read_exact(&mut initiator_nonce).await?;
+
+        let mut responder_nonce = [0u8; 32];
+        reader.read_exact(&mut responder_nonce).await?;
+
+        let mut responder_proof = [0u8; 32];
+        reader.read_exact(&mut responder_proof).await?;
+
         let mut auth_token = [0u8; 32];
         reader.read_exact(&mut auth_token).await?;
 
         let accepted = reader.read_u8().await? != 0;
         let worker_layer_count = reader.read_u32().await?;
+
+        let id_len = reader.read_u16().await? as usize;
+        ensure!(
+            id_len <= MAX_HANDSHAKE_STR_LEN,
+            "Handshake responder_peer_id length ({}) exceeds limit ({} bytes)",
+            id_len,
+            MAX_HANDSHAKE_STR_LEN
+        );
+        let mut id_buf = vec![0u8; id_len];
+        reader.read_exact(&mut id_buf).await?;
+        let responder_peer_id = String::from_utf8(id_buf)?;
 
         let err_len = reader.read_u16().await? as usize;
         ensure!(
@@ -1257,6 +1398,11 @@ impl HandshakeResponse {
 
         Ok(Self {
             version,
+            hop_protocol_version,
+            responder_peer_id,
+            initiator_nonce,
+            responder_nonce,
+            responder_proof,
             auth_token,
             accepted,
             worker_layer_count,
@@ -1816,10 +1962,17 @@ mod tests {
         let auth_token = [7u8; 32];
         let req = HandshakeRequest {
             version: PROTOCOL_VERSION,
+            hop_protocol_version: HOP_PROTOCOL_VERSION,
+            session_id: 99,
+            hop_index: 0,
+            initiator_peer_id: "coord-node".to_string(),
+            expected_responder_peer_id: "worker-node-1".to_string(),
+            canonical_target_addr: "192.168.1.50:9002".to_string(),
+            initiator_nonce: [3u8; 32],
             auth_token,
             stage_index: 1,
             total_stages: 3,
-            downstream_peer: "192.168.1.50:9002".to_string(),
+            downstream_peer: "worker-node-2@192.168.1.51:9002".to_string(),
             model_architecture: "qwen2".to_string(),
             hidden_dim: 5120,
             total_layers: 48,
@@ -1835,7 +1988,9 @@ mod tests {
         assert_eq!(decoded.auth_token, auth_token);
         assert_eq!(decoded.stage_index, 1);
         assert_eq!(decoded.total_stages, 3);
-        assert_eq!(decoded.downstream_peer, "192.168.1.50:9002");
+        assert_eq!(decoded.downstream_peer, "worker-node-2@192.168.1.51:9002");
+        assert_eq!(decoded.hop_protocol_version, HOP_PROTOCOL_VERSION);
+        assert_eq!(decoded.expected_responder_peer_id, "worker-node-1");
 
         let resp = HandshakeResponse::ok(auth_token);
         let resp_encoded = resp.encode();

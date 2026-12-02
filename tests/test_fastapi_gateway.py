@@ -1096,3 +1096,237 @@ def test_cluster_models_check_v2_errors_overlay_policy_and_staging_exclusion(cli
     bind, scope = pms.resolve_sync_bind_host("0.0.0.0", ts_ip="100.64.22.10")
     assert bind == "100.64.22.10"
     assert scope == "tailscale"
+
+
+def test_node_start_paired_peer_provenance_and_overlay_policy(client, monkeypatch, tmp_path):
+    """
+    Gateway /api/node/start and _validate_peers_csv bind non-loopback hops to
+    paired_peers.json identities (<peer_id>@<ip:port>), reject unpaired or
+    mismatched targets, propagate AEROMESH_PEER_ID into child env, and enforce
+    AEROMESH_PIPELINE_OVERLAY_ONLY.
+    """
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(exist_ok=True)
+    model_path = models_dir / "TestModel-Q4_K_M.gguf"
+    model_path.write_bytes(b"GGUF" + b"\x00" * 64)
+
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
+    monkeypatch.setattr(
+        gateway_app,
+        "load_paired_peers",
+        lambda: [
+            {"id": "p1", "peer_id": "worker-ts-01", "worker_endpoint": "100.64.55.12:50052"},
+            {"id": "p2", "peer_id": "worker-lan-02", "worker_endpoint": "192.168.1.44:50052"},
+        ],
+    )
+    monkeypatch.delenv("AEROMESH_PIPELINE_OVERLAY_ONLY", raising=False)
+
+    # Unpaired IP must fail closed with unpaired_peer_address
+    r_unpaired = client.post(
+        "/api/node/start",
+        json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "192.168.1.99:50052"},
+    )
+    assert r_unpaired.status_code == 400
+    assert "unpaired_peer_address" in r_unpaired.text
+
+    # Paired IP with wrong explicit peer_id must fail closed with unpaired_peer_mismatch
+    r_mismatch = client.post(
+        "/api/node/start",
+        json={
+            "role": "coordinator",
+            "model": "TestModel-Q4_K_M.gguf",
+            "peers": "rogue-peer@100.64.55.12:50052",
+        },
+    )
+    assert r_mismatch.status_code == 400
+    assert "unpaired_peer_mismatch" in r_mismatch.text
+
+    # Valid paired Tailscale + loopback hops run through real NodeRuntimeManager.start()
+    import io
+    captured = {}
+    nm = gateway_app.NodeRuntimeManager()
+
+    class FakeProc:
+        pid = 42424
+
+        def __init__(self, cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            self.stdout = io.StringIO("")
+            self._stopped = False
+
+        def poll(self):
+            return 0 if self._stopped else None
+
+        def terminate(self):
+            self._stopped = True
+
+        def kill(self):
+            self._stopped = True
+
+        def wait(self, timeout=None):
+            self._stopped = True
+            return 0
+
+    monkeypatch.setattr(gateway_app.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "node_manager", nm)
+
+    try:
+        r_ok = client.post(
+            "/api/node/start",
+            json={
+                "role": "coordinator",
+                "model": "TestModel-Q4_K_M.gguf",
+                "peers": "100.64.55.12:50052,127.0.0.1:50062",
+            },
+        )
+        assert r_ok.status_code == 200
+        local_id = gateway_app._local_peer_id()
+        expected_peers = f"worker-ts-01@100.64.55.12:50052,{local_id}@127.0.0.1:50062"
+        assert "--peers" in captured["cmd"]
+        assert captured["cmd"][captured["cmd"].index("--peers") + 1] == expected_peers
+        assert captured["env"]["AEROMESH_PEER_ID"] == local_id
+
+        # Overlay-only policy must reject both LAN paired peers and loopback hops
+        monkeypatch.setenv("AEROMESH_PIPELINE_OVERLAY_ONLY", "1")
+        r_lan_blocked = client.post(
+            "/api/node/start",
+            json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "192.168.1.44:50052"},
+        )
+        assert r_lan_blocked.status_code == 400
+        assert "overlay_policy_violation" in r_lan_blocked.text
+
+        r_loopback_blocked = client.post(
+            "/api/node/start",
+            json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "127.0.0.1:50052"},
+        )
+        assert r_loopback_blocked.status_code == 400
+        assert "overlay_policy_violation" in r_loopback_blocked.text
+
+        # Tailscale overlay paired peer remains allowed under overlay-only mode
+        r_ts_ok = client.post(
+            "/api/node/start",
+            json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "100.64.55.12:50052"},
+        )
+        assert r_ts_ok.status_code == 200
+        assert captured["cmd"][captured["cmd"].index("--peers") + 1] == "worker-ts-01@100.64.55.12:50052"
+    finally:
+        nm.stop()
+
+
+def test_node_start_paired_peer_provenance_and_overlay_policy(client, monkeypatch, tmp_path):
+    """
+    Gateway /api/node/start and _validate_peers_csv bind non-loopback hops to
+    paired_peers.json identities (<peer_id>@<ip:port>), reject unpaired or
+    mismatched targets, propagate AEROMESH_PEER_ID into child env, and enforce
+    AEROMESH_PIPELINE_OVERLAY_ONLY.
+    """
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(exist_ok=True)
+    model_path = models_dir / "TestModel-Q4_K_M.gguf"
+    model_path.write_bytes(b"GGUF" + b"\x00" * 64)
+
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
+    monkeypatch.setattr(
+        gateway_app,
+        "load_paired_peers",
+        lambda: [
+            {"id": "p1", "peer_id": "worker-ts-01", "worker_endpoint": "100.64.55.12:50052"},
+            {"id": "p2", "peer_id": "worker-lan-02", "worker_endpoint": "192.168.1.44:50052"},
+        ],
+    )
+    monkeypatch.delenv("AEROMESH_PIPELINE_OVERLAY_ONLY", raising=False)
+
+    # Unpaired IP must fail closed with unpaired_peer_address
+    r_unpaired = client.post(
+        "/api/node/start",
+        json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "192.168.1.99:50052"},
+    )
+    assert r_unpaired.status_code == 400
+    assert "unpaired_peer_address" in r_unpaired.text
+
+    # Paired IP with wrong explicit peer_id must fail closed with unpaired_peer_mismatch
+    r_mismatch = client.post(
+        "/api/node/start",
+        json={
+            "role": "coordinator",
+            "model": "TestModel-Q4_K_M.gguf",
+            "peers": "rogue-peer@100.64.55.12:50052",
+        },
+    )
+    assert r_mismatch.status_code == 400
+    assert "unpaired_peer_mismatch" in r_mismatch.text
+
+    # Valid paired Tailscale + loopback hops run through real NodeRuntimeManager.start()
+    import io
+    captured = {}
+    nm = gateway_app.NodeRuntimeManager()
+
+    class FakeProc:
+        pid = 42424
+
+        def __init__(self, cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env", {})
+            self.stdout = io.StringIO("")
+            self._stopped = False
+
+        def poll(self):
+            return 0 if self._stopped else None
+
+        def terminate(self):
+            self._stopped = True
+
+        def kill(self):
+            self._stopped = True
+
+        def wait(self, timeout=None):
+            self._stopped = True
+            return 0
+
+    monkeypatch.setattr(gateway_app.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "node_manager", nm)
+
+    try:
+        r_ok = client.post(
+            "/api/node/start",
+            json={
+                "role": "coordinator",
+                "model": "TestModel-Q4_K_M.gguf",
+                "peers": "100.64.55.12:50052,127.0.0.1:50062",
+            },
+        )
+        assert r_ok.status_code == 200
+        local_id = gateway_app._local_peer_id()
+        expected_peers = f"worker-ts-01@100.64.55.12:50052,{local_id}@127.0.0.1:50062"
+        assert "--peers" in captured["cmd"]
+        assert captured["cmd"][captured["cmd"].index("--peers") + 1] == expected_peers
+        assert captured["env"]["AEROMESH_PEER_ID"] == local_id
+
+        # Overlay-only policy must reject both LAN paired peers and loopback hops
+        monkeypatch.setenv("AEROMESH_PIPELINE_OVERLAY_ONLY", "1")
+        r_lan_blocked = client.post(
+            "/api/node/start",
+            json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "192.168.1.44:50052"},
+        )
+        assert r_lan_blocked.status_code == 400
+        assert "overlay_policy_violation" in r_lan_blocked.text
+
+        r_loopback_blocked = client.post(
+            "/api/node/start",
+            json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "127.0.0.1:50052"},
+        )
+        assert r_loopback_blocked.status_code == 400
+        assert "overlay_policy_violation" in r_loopback_blocked.text
+
+        # Tailscale overlay paired peer remains allowed under overlay-only mode
+        r_ts_ok = client.post(
+            "/api/node/start",
+            json={"role": "coordinator", "model": "TestModel-Q4_K_M.gguf", "peers": "100.64.55.12:50052"},
+        )
+        assert r_ts_ok.status_code == 200
+        assert captured["cmd"][captured["cmd"].index("--peers") + 1] == "worker-ts-01@100.64.55.12:50052"
+    finally:
+        nm.stop()

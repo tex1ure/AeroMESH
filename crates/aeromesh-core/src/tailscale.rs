@@ -1,11 +1,105 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tracing::{info, warn};
+
+/// Returns `true` when `ip` belongs to the Tailscale CGNAT IPv4 (`100.64.0.0/10`)
+/// or Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`) overlay range.
+pub fn is_tailscale_overlay_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (64..=127).contains(&o[1])
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// Classifies a validated socket address as `"loopback"`, `"tailscale"`, or `"lan"`.
+pub fn classify_transport_scope(addr: &SocketAddr) -> &'static str {
+    if addr.ip().is_loopback() {
+        "loopback"
+    } else if is_tailscale_overlay_ip(addr.ip()) {
+        "tailscale"
+    } else {
+        "lan"
+    }
+}
+
+/// Checks whether strict Tailscale overlay routing is enforced for pipeline hops.
+pub fn overlay_only_pipeline_enabled() -> bool {
+    std::env::var("AEROMESH_PIPELINE_OVERLAY_ONLY")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Resolves and validates a downstream hop address once into a concrete `SocketAddr`,
+/// preventing DNS rebinding between validation and dial and enforcing optional overlay policy.
+pub async fn resolve_and_validate_hop_addr(
+    raw_addr: &str,
+    overlay_only: bool,
+) -> Result<SocketAddr> {
+    let trimmed = raw_addr.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('/') && !trimmed.contains(char::is_whitespace),
+        "Invalid downstream hop address '{}'",
+        raw_addr
+    );
+
+    let resolved = if let Ok(lit) = trimmed.parse::<SocketAddr>() {
+        lit
+    } else {
+        tokio::net::lookup_host(trimmed)
+            .await
+            .with_context(|| format!("Failed to resolve downstream hop address '{}'", trimmed))?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No addresses resolved for '{}'", trimmed))?
+    };
+
+    ensure!(
+        resolved.port() > 0,
+        "Invalid port 0 on downstream hop '{}'",
+        trimmed
+    );
+    let ip = resolved.ip();
+    ensure!(
+        !ip.is_unspecified() && !ip.is_multicast(),
+        "Blocked unspecified/multicast downstream hop address '{}'",
+        resolved
+    );
+    let is_link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    ensure!(
+        !is_link_local,
+        "Blocked link-local downstream hop address '{}'",
+        resolved
+    );
+
+    if overlay_only {
+        ensure!(
+            is_tailscale_overlay_ip(ip),
+            "overlay_policy_violation: downstream hop {} is outside the Tailscale overlay while AEROMESH_PIPELINE_OVERLAY_ONLY is enabled",
+            resolved
+        );
+    }
+
+    Ok(resolved)
+}
 
 /// Deserialises a field that Tailscale may emit as `null`, omits entirely, or
 /// populates with a list — treating both of the former as an empty list.

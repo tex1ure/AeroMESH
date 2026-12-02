@@ -315,7 +315,7 @@ Hosted by the FastAPI gateway (`:7860`) so users can search, download, upload, o
 Hosted by the FastAPI gateway (`:7860`) for starting, stopping, and inspecting local coordinator or worker processes from the UI or scripts.
 
 - **`GET /api/node/state`** — Returns local role, detected GPU, structured `hardware` VRAM/RAM metrics, Wi-Fi/Tailscale IPs, cluster fingerprint, installed models, and recent node logs.
-- **`POST /api/node/start`** — Spawns a local coordinator or worker process (optionally passing a strictly validated `--layers <start>..<end>` range from the Auto Layer-Split Planner):
+- **`POST /api/node/start`** — Spawns a local coordinator or worker process (optionally passing a strictly validated `--layers <start>..<end>` range from the Auto Layer-Split Planner). Each non-loopback entry in `peers` is validated against the local paired-cluster registry (`paired_peers.json`) and resolved to `<peer_id>@<ip:port>` for `aeromesh-hop-v2` downstream verification (unpaired IPs return `400` with `unpaired_peer_address`; mismatches return `unpaired_peer_mismatch`). Setting `AEROMESH_PIPELINE_OVERLAY_ONLY=1` enforces Tailscale overlay IPs (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and rejects LAN/loopback hops (`overlay_policy_violation`):
   ```json
   {
     "role": "coordinator",

@@ -133,11 +133,15 @@ Returned directly from the terminal stage to the Coordinator in 1 hop.
 | `31..35` | `text_len` | `u32` | Byte length of UTF-8 token text |
 | `35..end` | `token_text` | `[u8]` | Decoded UTF-8 token fragment |
 
-### Mutual Handshake (`AHSK` / `AHSR`)
+### Mutual Hop Handshake (`AHSK` / `AHSR` + `aeromesh-hop-v2`)
 
-Before streaming activations:
-1. Coordinator sends `HandshakeRequest` (`b"AHSK"`) with model architecture, total layers, hidden dim, and a SHA-256 auth token derived from `AEROMESH_WORKER_SECRET`.
-2. Worker validates the token in constant time (`constant_time_eq_32`), verifies its local GGUF slice matches the requested layer range, and replies with `HandshakeResponse` (`b"AHSR"`).
+Before streaming activations on any hop (coordinator hop 0 or intermediate relay hop ≥ 1):
+1. Control planes pass explicit `<peer_id>@<ip:port>` hops resolved from `paired_peers.json` (or loopback for local dev) and inject `AEROMESH_PEER_ID` into managed workers. When `AEROMESH_PIPELINE_OVERLAY_ONLY=1` is set, non-Tailscale hops are rejected (`overlay_policy_violation`).
+2. Both coordinator and intermediate relays connect exclusively via `connect_authenticated_next_hop` -> `AuthenticatedHopChannel::establish_verified`:
+   - `SecureTcpChannel` completes the AMSH mutual handshake (`ClusterKeyState` epoch-checked) and ChaCha20-Poly1305 AEAD transport setup.
+   - Sender computes a destination-bound initiator proof (`aeromesh-hop-v2-init|`) over `HopAuthContext` (`session_id`, `hop_index`, `initiator_peer_id`, `expected_responder_peer_id`, `canonical_target_addr`, `layer_range`, `key_epoch`) and fresh non-zero `initiator_nonce`, transmitting `HandshakeRequest` (`b"AHSK"`, `hop_protocol_version == 2`).
+   - Receiver validates `hop_protocol_version == 2`, layer slice ownership, non-reflection, and initiator proof in constant time (`subtle::ConstantTimeEq`), replies with `HandshakeResponse` (`b"AHSR"`) carrying its `responder_peer_id`, fresh non-zero `responder_nonce` != `initiator_nonce`, and responder proof (`aeromesh-hop-v2-resp|`).
+3. Sender verifies `responder_peer_id == expected_responder_peer_id` and `responder_proof` in constant time, then both sides derive per-hop directional AEAD keys via `rekey_for_hop`. Any failure rejects with `downstream_peer_auth_failed` before any activation bytes are written, and active hops abort immediately on `ClusterKeyState` epoch rotation.
 
 ---
 

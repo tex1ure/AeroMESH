@@ -888,11 +888,7 @@ async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde
             false,
         )
     } else if !is_connected {
-        (
-            "Worker Disconnected",
-            "Worker Offline",
-            false,
-        )
+        ("Worker Disconnected", "Worker Offline", false)
     } else if is_shm_transport || is_loopback_worker {
         (
             "Intra-Host Shared Memory (SHM)",
@@ -906,11 +902,7 @@ async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde
             true,
         )
     } else {
-        (
-            "Wi-Fi / LAN Direct TCP",
-            "LAN Direct TCP",
-            false,
-        )
+        ("Wi-Fi / LAN Direct TCP", "LAN Direct TCP", false)
     };
     let (codec_name, bytes_per_elem) = match std::env::var("AEROMESH_ACTIVATION_DTYPE")
         .unwrap_or_else(|_| "int8".to_string())
@@ -1018,7 +1010,11 @@ fn build_tool_and_json_system_directive(
                 tools_json
             );
             if let Some(tc) = tool_choice {
-                if tc.as_str().map(|s| s.eq_ignore_ascii_case("required")).unwrap_or(false) {
+                if tc
+                    .as_str()
+                    .map(|s| s.eq_ignore_ascii_case("required"))
+                    .unwrap_or(false)
+                {
                     directive.push_str("\nYou MUST call at least one of the provided tools using <tool_call></tool_call>.");
                 } else if let Some(forced_name) = tc
                     .get("function")
@@ -1140,7 +1136,10 @@ fn format_message_body(msg: &ChatMessage) -> String {
             .as_deref()
             .or(msg.tool_call_id.as_deref())
             .unwrap_or("tool");
-        return format!("<tool_response name=\"{}\">\n{}\n</tool_response>", label, base);
+        return format!(
+            "<tool_response name=\"{}\">\n{}\n</tool_response>",
+            label, base
+        );
     }
     if role == "assistant" {
         if let Some(ref tc) = msg.tool_calls {
@@ -1251,7 +1250,10 @@ fn format_chat_prompt(
                 } else {
                     role.as_str()
                 };
-                prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", mapped_role, clean));
+                prompt.push_str(&format!(
+                    "<|im_start|>{}\n{}<|im_end|>\n",
+                    mapped_role, clean
+                ));
             }
 
             prompt.push_str("<|im_start|>assistant\n");
@@ -1526,12 +1528,8 @@ async fn handle_chat_completions(
                     .map(|s| s.to_string())
             })
             .collect();
-        let has_tools = req
-            .tools
-            .as_ref()
-            .map(|t| !t.is_empty())
-            .unwrap_or(false)
-            && !tool_choice_is_none;
+        let has_tools =
+            req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) && !tool_choice_is_none;
         let json_mode = req
             .response_format
             .as_ref()
@@ -1861,6 +1859,7 @@ mod tests {
             model_path: std::path::PathBuf::from("mock.gguf"),
             local_slice: crate::LayerSliceConfig::new(0, 0, 1).unwrap(),
             worker_addrs: Vec::new(),
+            worker_peer_ids: Vec::new(),
             instance: None,
             status: CoordinatorStatus::Closed,
             hidden_dim: 128,
@@ -1993,6 +1992,7 @@ mod tests {
             model_path: std::path::PathBuf::from("mock.gguf"),
             local_slice: crate::LayerSliceConfig::new(0, 0, 1).unwrap(),
             worker_addrs: Vec::new(),
+            worker_peer_ids: Vec::new(),
             instance: None,
             status: CoordinatorStatus::Closed,
             hidden_dim: 128,

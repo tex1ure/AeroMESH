@@ -1143,24 +1143,98 @@ def _resolve_confined_model_file(raw_model: str) -> str:
     raise FileNotFoundError(f"Model {filename!r} not found in models directory")
 
 
+def _local_peer_id() -> str:
+    explicit = os.environ.get("AEROMESH_PEER_ID", "").strip()
+    if explicit:
+        return explicit
+    return _local_node_name()
+
+
+def _is_tailscale_ip_obj(ip_obj) -> bool:
+    if ip_obj.version == 4:
+        return ip_obj in ipaddress.ip_network("100.64.0.0/10")
+    return ip_obj in ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
+def _pipeline_overlay_only_enabled() -> bool:
+    return os.getenv("AEROMESH_PIPELINE_OVERLAY_ONLY", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _validate_peers_csv(raw_peers: str) -> str:
+    """
+    Validate requested downstream hops strictly against paired_peers.json (or local
+    loopback) and emit canonical `<peer_id>@<ip:port>` hop entries. Rejects arbitrary
+    unpaired remote addresses, mismatched `(peer_id, addr)` pairs, and non-overlay
+    addresses when `AEROMESH_PIPELINE_OVERLAY_ONLY` is set.
+    """
     trimmed = str(raw_peers or "").strip()
     if not trimmed:
         return ""
+    paired_peers = load_paired_peers()
+    overlay_only = _pipeline_overlay_only_enabled()
+    local_id = _local_peer_id()
     validated = []
     for item in trimmed.split(","):
         part = item.strip()
         if not part:
             continue
-        if ":" not in part:
+        explicit_id = None
+        addr_part = part
+        if "@" in part:
+            explicit_id, addr_part = part.split("@", 1)
+            explicit_id = explicit_id.strip()
+            addr_part = addr_part.strip()
+        if ":" not in addr_part:
             raise ValueError(f"Invalid peer address {part!r}: expected IP:PORT")
-        host, port_s = part.rsplit(":", 1)
+        host, port_s = addr_part.rsplit(":", 1)
         host = host.strip("[]")
-        ipaddress.ip_address(host)
+        ip_obj = ipaddress.ip_address(host)
         port_num = int(port_s)
         if not (1 <= port_num <= 65535):
             raise ValueError(f"Invalid peer port in {part!r}")
-        validated.append(f"{host}:{port_num}")
+        canonical_addr = f"[{host}]:{port_num}" if ip_obj.version == 6 else f"{host}:{port_num}"
+
+        if overlay_only and not _is_tailscale_ip_obj(ip_obj):
+            raise ValueError(
+                f"overlay_policy_violation: Peer {canonical_addr} is outside the Tailscale overlay while AEROMESH_PIPELINE_OVERLAY_ONLY is enabled."
+            )
+
+        if ip_obj.is_loopback:
+            if explicit_id and explicit_id != local_id:
+                raise ValueError(
+                    f"unpaired_peer_mismatch: Peer ID {explicit_id!r} does not match local identity {local_id!r} for {canonical_addr}."
+                )
+            resolved_id = local_id
+        else:
+            match = None
+            for p in paired_peers:
+                w_ep = str(p.get("worker_endpoint") or "").strip()
+                if w_ep == canonical_addr or (
+                    host in (str(p.get("wifi_ip") or "").strip(), str(p.get("tailscale_ip") or "").strip())
+                    and extract_host_from_endpoint(w_ep) == host
+                    and (":" not in w_ep or w_ep.rsplit(":", 1)[-1] == str(port_num))
+                ):
+                    match = p
+                    break
+            if match is None:
+                raise ValueError(
+                    f"unpaired_peer_address: Peer {canonical_addr} is not in the paired cluster registry."
+                )
+            reg_id = str(match.get("peer_id") or match.get("node_name") or "").strip()
+            if not reg_id:
+                raise ValueError(f"unpaired_peer_address: Paired peer {canonical_addr} is missing peer_id.")
+            if explicit_id and explicit_id not in (reg_id, str(match.get("id") or "").strip()):
+                raise ValueError(
+                    f"unpaired_peer_mismatch: Peer ID {explicit_id!r} does not match paired identity {reg_id!r} for {canonical_addr}."
+                )
+            resolved_id = reg_id
+
+        validated.append(f"{resolved_id}@{canonical_addr}")
     return ",".join(validated)
 
 
@@ -1308,6 +1382,8 @@ class NodeRuntimeManager:
         env_map["AEROMESH_N_CTX"] = str(safe_n_ctx)
         env_map["AEROMESH_NGL"] = str(safe_ngl)
         env_map["AEROMESH_SUPERVISOR_TOKEN"] = supervisor_token
+        if not env_map.get("AEROMESH_PEER_ID", "").strip():
+            env_map["AEROMESH_PEER_ID"] = _local_peer_id()
         if control_bind:
             env_map["AEROMESH_CONTROL_BIND"] = control_bind
         else:

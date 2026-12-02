@@ -349,7 +349,10 @@ pub async fn post_model_paths(
     State(hub): State<ModelHubState>,
     Json(req): Json<ManagePathReq>,
 ) -> impl IntoResponse {
-    let action = req.action.unwrap_or_else(|| "add".to_string()).to_ascii_lowercase();
+    let action = req
+        .action
+        .unwrap_or_else(|| "add".to_string())
+        .to_ascii_lowercase();
     let trimmed = req.path.trim().trim_matches('"');
     if trimmed.is_empty() {
         return (
@@ -457,7 +460,8 @@ pub async fn post_import_model_path(
         let part = primary.join(format!("{}.part", safe_name));
         let src_clone = p.clone();
         let part_clone = part.clone();
-        let copy_res = tokio::task::spawn_blocking(move || std::fs::copy(&src_clone, &part_clone)).await;
+        let copy_res =
+            tokio::task::spawn_blocking(move || std::fs::copy(&src_clone, &part_clone)).await;
         match copy_res {
             Ok(Ok(_)) => {
                 if let Err(e) = std::fs::rename(&part, &dest) {
@@ -502,7 +506,10 @@ pub struct BrowseReq {
 }
 
 pub async fn post_browse_path(Json(req): Json<BrowseReq>) -> impl IntoResponse {
-    let mode = req.mode.unwrap_or_else(|| "file".to_string()).to_ascii_lowercase();
+    let mode = req
+        .mode
+        .unwrap_or_else(|| "file".to_string())
+        .to_ascii_lowercase();
     #[cfg(target_os = "windows")]
     {
         let selected = tokio::task::spawn_blocking(move || {
@@ -522,7 +529,10 @@ pub async fn post_browse_path(Json(req): Json<BrowseReq>) -> impl IntoResponse {
         .await
         .ok()
         .flatten();
-        (StatusCode::OK, Json(json!({"supported": true, "path": selected})))
+        (
+            StatusCode::OK,
+            Json(json!({"supported": true, "path": selected})),
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -606,7 +616,9 @@ pub async fn post_upload_model(
                         let _ = tokio::fs::remove_file(&part).await;
                         return (
                             StatusCode::BAD_REQUEST,
-                            Json(json!({"detail": "Dropped file is not a valid GGUF model (missing GGUF magic header)."})),
+                            Json(
+                                json!({"detail": "Dropped file is not a valid GGUF model (missing GGUF magic header)."}),
+                            ),
                         );
                     }
                 }
@@ -691,7 +703,9 @@ pub async fn post_delete_model(
     let Ok(cand_canon) = std::fs::canonicalize(&candidate) else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"detail": "Only models stored in AeroMESH's managed folder can be deleted here."})),
+            Json(
+                json!({"detail": "Only models stored in AeroMESH's managed folder can be deleted here."}),
+            ),
         );
     };
     if !cand_canon.starts_with(&primary_canon) || !cand_canon.is_file() {
@@ -838,7 +852,9 @@ pub async fn get_hf_files(Query(query): Query<HfFilesQuery>) -> impl IntoRespons
     if !resp.status().is_success() {
         return (
             StatusCode::BAD_GATEWAY,
-            Json(json!({"detail": format!("Hugging Face returned HTTP {} for {}", resp.status(), repo_id)})),
+            Json(
+                json!({"detail": format!("Hugging Face returned HTTP {} for {}", resp.status(), repo_id)}),
+            ),
         );
     }
 
@@ -879,8 +895,16 @@ pub async fn get_hf_files(Query(query): Query<HfFilesQuery>) -> impl IntoRespons
         .collect();
 
     files.sort_by(|a, b| {
-        let ra = if a["recommended"].as_bool().unwrap_or(false) { 0 } else { 1 };
-        let rb = if b["recommended"].as_bool().unwrap_or(false) { 0 } else { 1 };
+        let ra = if a["recommended"].as_bool().unwrap_or(false) {
+            0
+        } else {
+            1
+        };
+        let rb = if b["recommended"].as_bool().unwrap_or(false) {
+            0
+        } else {
+            1
+        };
         ra.cmp(&rb).then_with(|| {
             a["size_bytes"]
                 .as_u64()
@@ -917,7 +941,10 @@ pub async fn post_start_download(
             Ok(r) => r,
             Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"detail": e}))),
         };
-        raw_url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, raw_filename);
+        raw_url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            repo_id, raw_filename
+        );
     }
 
     let url = match validate_hf_url(&raw_url) {
@@ -1077,7 +1104,12 @@ async fn run_download_task(
     let mut file = match tokio::fs::File::create(&part).await {
         Ok(f) => f,
         Err(e) => {
-            set_err(&hub, &download_id, "error", format!("Cannot write file: {}", e));
+            set_err(
+                &hub,
+                &download_id,
+                "error",
+                format!("Cannot write file: {}", e),
+            );
             return;
         }
     };
@@ -1091,7 +1123,12 @@ async fn run_download_task(
         if cancel_flag.load(Ordering::Relaxed) {
             drop(file);
             let _ = tokio::fs::remove_file(&part).await;
-            set_err(&hub, &download_id, "cancelled", "Cancelled by user".to_string());
+            set_err(
+                &hub,
+                &download_id,
+                "cancelled",
+                "Cancelled by user".to_string(),
+            );
             return;
         }
         let chunk = match chunk_res {
@@ -1113,7 +1150,8 @@ async fn run_download_task(
                     &hub,
                     &download_id,
                     "error",
-                    "Downloaded file is not a valid GGUF model (missing GGUF magic header).".to_string(),
+                    "Downloaded file is not a valid GGUF model (missing GGUF magic header)."
+                        .to_string(),
                 );
                 return;
             }
@@ -1121,12 +1159,18 @@ async fn run_download_task(
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part).await;
-            set_err(&hub, &download_id, "error", format!("Disk write error: {}", e));
+            set_err(
+                &hub,
+                &download_id,
+                "error",
+                format!("Disk write error: {}", e),
+            );
             return;
         }
         downloaded += chunk.len() as u64;
         let elapsed = t0.elapsed().as_secs_f64().max(0.05);
-        let speed_mbps = (((downloaded as f64) / (1024.0 * 1024.0)) / elapsed * 100.0).round() / 100.0;
+        let speed_mbps =
+            (((downloaded as f64) / (1024.0 * 1024.0)) / elapsed * 100.0).round() / 100.0;
         let pct = if total_bytes > 0 {
             (((downloaded as f64) / (total_bytes as f64)) * 1000.0).round() / 10.0
         } else {
@@ -1160,7 +1204,12 @@ async fn run_download_task(
 
     if let Err(e) = tokio::fs::rename(&part, &dest).await {
         let _ = tokio::fs::remove_file(&part).await;
-        set_err(&hub, &download_id, "error", format!("Finalize failed: {}", e));
+        set_err(
+            &hub,
+            &download_id,
+            "error",
+            format!("Finalize failed: {}", e),
+        );
         return;
     }
 
