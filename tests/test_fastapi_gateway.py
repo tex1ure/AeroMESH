@@ -164,18 +164,23 @@ def test_static_assets_are_served(client):
 # ---------------------------------------------------------------------------
 # Graceful offline fallbacks
 # ---------------------------------------------------------------------------
-def test_models_fallback_when_backend_offline(client):
+def test_models_fallback_when_backend_offline(client, monkeypatch, tmp_path):
     """Offline /v1/models falls back to a local scan with the documented schema."""
+    _patch_backend(monkeypatch, get_response=MockResponse(503))
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(tmp_path)])
+    (tmp_path / "installed.gguf").touch()
     response = client.get("/v1/models")
     assert response.status_code == 200
     data = response.json()
     assert data.get("object") == "list"
     assert isinstance(data["data"], list)
+    assert [entry["id"] for entry in data["data"]] == ["installed.gguf"]
 
     for entry in data["data"]:
         # Shape promised by API_REFERENCE.md.
         assert set(entry) >= {"id", "object", "created", "owned_by", "is_active"}
         assert entry["object"] == "model"
+        assert entry["is_active"] is False
         # Absolute local paths must not be disclosed.
         assert os.sep not in entry["id"]
         # Internal partition files must never be offered as loadable models.

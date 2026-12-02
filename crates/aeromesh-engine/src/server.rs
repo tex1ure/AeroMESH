@@ -754,13 +754,13 @@ async fn handle_switch_model(
 
     info!(target = %model_path.display(), "Switching coordinator active model...");
     let mut coord = state.coordinator.lock().await;
-    if let Err(e) = coord.switch_model(&model_path) {
+    if let Err(e) = coord.switch_model(&model_path).await {
         error!(error = %e, "Failed to switch model");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
                 "status": "error",
-                "message": format!("Failed to switch model: {}", e)
+                "message": format!("Failed to switch model: {e:#}")
             })),
         ));
     }
@@ -793,6 +793,7 @@ async fn handle_switch_model(
 async fn handle_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut model_list = Vec::new();
     let current_model = state.model_name.lock().await.clone();
+    let ready = state.coordinator.try_lock().map_or(true, |coord| coord.is_ready());
 
     // Check configured models directories (%LOCALAPPDATA%\AeroMesh\models, ./models, etc.)
     let mut seen = std::collections::HashSet::new();
@@ -817,7 +818,7 @@ async fn handle_models(State(state): State<Arc<AppState>>) -> Json<serde_json::V
                         "object": "model",
                         "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
                         "owned_by": "local_disk",
-                        "is_active": name == current_model
+                        "is_active": ready && name == current_model
                     }));
                 }
             }
@@ -830,7 +831,7 @@ async fn handle_models(State(state): State<Arc<AppState>>) -> Json<serde_json::V
             "object": "model",
             "created": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
             "owned_by": "aeromesh-cluster",
-            "is_active": true
+            "is_active": ready
         }));
     }
 
@@ -1329,7 +1330,7 @@ async fn handle_chat_completions(
         if target_model != &current_mn {
             if let Ok(model_path) = aeromesh_core::resolve_confined_model_path(target_model) {
                 let mut coord = state.coordinator.lock().await;
-                if let Err(e) = coord.switch_model(&model_path) {
+                if let Err(e) = coord.switch_model(&model_path).await {
                     error!(error = %e, target_model = %target_model, "Failed to switch model on chat request");
                     return ApiErrorResponse::internal(format!(
                         "Failed to switch to requested model '{}': {}",
@@ -1870,6 +1871,7 @@ mod tests {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: Arc::new(aeromesh_core::ClusterKeyState::from_env()),
+            local_worker: None,
         };
         let server = PipelineHttpServer::new(dummy_client, "mock".to_string());
         let Json(res) = handle_chat_abort(State(server.state.clone())).await;
@@ -2003,6 +2005,7 @@ mod tests {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: ks.clone(),
+            local_worker: None,
         };
         let server = PipelineHttpServer::new_with_supervisor_token(
             dummy_client,

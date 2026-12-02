@@ -476,17 +476,23 @@ fn spawn_role_process(
         return Err("Previous managed engine process refused to terminate".to_string());
     }
 
-    let engine_exe = [
-        install_dir.join("aeromesh.exe"),
-        install_dir.join("bin").join("aeromesh.exe"),
-        install_dir
-            .join("target")
-            .join("release")
-            .join("aeromesh.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .unwrap_or_else(|| PathBuf::from("aeromesh.exe"));
+    let release_engine = install_dir
+        .join("target")
+        .join("release")
+        .join("aeromesh.exe");
+    // Match launch-app.bat in source checkouts, where stale copies may also exist.
+    let engine_exe = install_dir
+        .join("Cargo.toml")
+        .is_file()
+        .then(|| release_engine.clone())
+        .into_iter()
+        .chain([
+            install_dir.join("aeromesh.exe"),
+            install_dir.join("bin").join("aeromesh.exe"),
+            release_engine,
+        ])
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("aeromesh.exe"));
 
     let supervisor_token = generate_csprng_hex(32);
     let mut control_bind: Option<String> = None;
@@ -796,20 +802,25 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+enum BackendRequestError {
+    Unreachable(String),
+    Response(String),
+}
+
 async fn backend_http_json(
     method: &str,
     path: &str,
     api_key: &str,
     body: Option<&[u8]>,
     read_timeout: Duration,
-) -> Result<(u16, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), BackendRequestError> {
     let mut stream = tokio::time::timeout(
         Duration::from_millis(1500),
         TcpStream::connect("127.0.0.1:8080"),
     )
     .await
-    .map_err(|_| "Timeout connecting to 127.0.0.1:8080".to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|_| BackendRequestError::Unreachable("Timed out connecting to the coordinator.".into()))?
+    .map_err(|e| BackendRequestError::Unreachable(e.to_string()))?;
 
     let payload = body.unwrap_or(&[]);
     let req_head = format!(
@@ -822,19 +833,19 @@ async fn backend_http_json(
     stream
         .write_all(req_head.as_bytes())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| BackendRequestError::Response(e.to_string()))?;
     if !payload.is_empty() {
-        stream.write_all(payload).await.map_err(|e| e.to_string())?;
+        stream.write_all(payload).await.map_err(|e| BackendRequestError::Response(e.to_string()))?;
     }
 
     let mut raw = Vec::new();
     tokio::time::timeout(read_timeout, stream.read_to_end(&mut raw))
         .await
-        .map_err(|_| "Timed out waiting for coordinator response".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| BackendRequestError::Response("Timed out waiting for the coordinator response.".into()))?
+        .map_err(|e| BackendRequestError::Response(e.to_string()))?;
 
     let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("Malformed HTTP response from coordinator".to_string());
+        return Err(BackendRequestError::Response("Malformed HTTP response from coordinator".into()));
     };
     let head_str = String::from_utf8_lossy(&raw[..sep]);
     let status = head_str
@@ -943,14 +954,13 @@ async fn get_models(State(st): State<Arc<DesktopState>>) -> impl IntoResponse {
         .as_secs();
     let list: Vec<Value> = gguf_models
         .into_iter()
-        .enumerate()
-        .map(|(idx, name)| {
+        .map(|name| {
             json!({
                 "id": name,
                 "object": "model",
                 "created": now_secs,
                 "owned_by": "local_disk",
-                "is_active": idx == 0
+                "is_active": false
             })
         })
         .collect();
@@ -1023,11 +1033,13 @@ async fn post_model_switch(State(st): State<Arc<DesktopState>>, body: Bytes) -> 
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(resp))
             .unwrap(),
-        Err(e) => Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(json!({ "error": e }).to_string()))
-            .unwrap(),
+        Err(error) => {
+            let (code, message) = match error {
+                BackendRequestError::Unreachable(message) => ("backend_unreachable", message),
+                BackendRequestError::Response(message) => ("backend_response_error", message),
+            };
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": code, "message": message }))).into_response()
+        }
     }
 }
 

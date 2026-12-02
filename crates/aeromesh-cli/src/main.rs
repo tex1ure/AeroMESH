@@ -3,9 +3,9 @@ mod pairing;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -270,7 +270,7 @@ impl Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal()))
         .with(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
@@ -745,59 +745,14 @@ async fn main() -> Result<()> {
 
                     let shared_key_state =
                         std::sync::Arc::new(aeromesh_core::ClusterKeyState::from_env());
-                    let worker_key_state = shared_key_state.clone();
-
-                    // Spawn worker in background task sharing the live ClusterKeyState
-                    let worker_model = model_path.clone();
-                    tokio::spawn(async move {
-                        match PipelineWorkerService::new_with_key_state(
-                            &worker_model,
-                            worker_slice,
-                            worker_ngl,
-                            worker_key_state,
-                        ) {
-                            Ok(service) => {
-                                if let Err(e) = service.run_server("127.0.0.1", worker_port).await {
-                                    warn!(error = %e, "Local worker server exited with error");
-                                }
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "Failed to initialize local worker stage");
-                            }
-                        }
-                    });
-
-                    // Wait for worker TCP listener readiness instead of a hardcoded 500ms sleep
-                    // (large models can take 5-25s to load into VRAM).
-                    let worker_addr: SocketAddr =
-                        format!("127.0.0.1:{}", worker_port).parse().unwrap();
-                    let wait_start = std::time::Instant::now();
-                    let max_wait = Duration::from_secs(60);
-                    let mut worker_ready = false;
-                    while wait_start.elapsed() < max_wait {
-                        if tokio::time::timeout(
-                            Duration::from_millis(250),
-                            tokio::net::TcpStream::connect(worker_addr),
-                        )
-                        .await
-                        .is_ok_and(|res| res.is_ok())
-                        {
-                            worker_ready = true;
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    if worker_ready {
-                        info!(
-                            elapsed_ms = wait_start.elapsed().as_millis(),
-                            "Local Stage 2 worker is listening on {}", worker_addr
-                        );
-                    } else {
-                        warn!(
-                            "Timed out waiting for local Stage 2 worker on {}; continuing with lazy reconnect",
-                            worker_addr
-                        );
-                    }
+                    let mut worker = PipelineWorkerService::new_with_key_state(
+                        &model_path,
+                        worker_slice,
+                        worker_ngl,
+                        shared_key_state.clone(),
+                    )
+                    .context("Failed to initialize local worker stage")?;
+                    let worker_addr = SocketAddr::from(([127, 0, 0, 1], worker_port));
 
                     let model_name = model_path
                         .file_name()
@@ -805,7 +760,7 @@ async fn main() -> Result<()> {
                         .unwrap_or_else(|| "aeromesh-model".to_string());
 
                     let local_worker_id = aeromesh_core::resolve_local_peer_id("worker");
-                    let client = PipelineCoordinatorClient::new_with_hops_and_key_state(
+                    let mut client = PipelineCoordinatorClient::new_with_hops_and_key_state(
                         &model_path,
                         vec![worker_addr],
                         vec![local_worker_id],
@@ -813,8 +768,12 @@ async fn main() -> Result<()> {
                         coord_ngl,
                         shared_key_state,
                     )?;
+                    client.attach_local_worker(&mut worker, resolved_ngl);
                     let server = PipelineHttpServer::new(client, model_name);
-                    server.run(&bind, api_port).await?;
+                    tokio::try_join!(
+                        worker.run_server("127.0.0.1", worker_port),
+                        server.run(&bind, api_port),
+                    )?;
                 }
                 _ => {
                     anyhow::bail!(

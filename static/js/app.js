@@ -33,6 +33,8 @@ window.getApiUrl = window.getApiUrl || function(path) {
   }
 
   let activeModel = 'Loading...';
+  let modelSwitchPending = false;
+  let modelSelectionRevision = 0;
   let availableModels = [];
   let clusterState = 'offline';
   let lastClusterPayload = null;
@@ -373,65 +375,100 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
   // --- DYNAMIC BACKEND FETCHING (ZERO HARDCODING) ---
   async function fetchModels() {
+    const revision = modelSelectionRevision;
     try {
       const resp = await fetch(getApiUrl('/v1/models'));
       if (resp.ok) {
         const data = await resp.json();
+        if (modelSwitchPending || revision !== modelSelectionRevision) return;
         availableModels = data.data || [];
         if (availableModels.length > 0) {
           const activeItem = availableModels.find((m) => m.is_active);
-          activeModel = activeItem ? activeItem.id : (activeModel || availableModels[0].id);
-          elements.activeModelName.textContent = activeModel;
+          activeModel = activeItem?.id || null;
+          elements.activeModelName.textContent = activeModel || 'Select a model';
         } else {
+          activeModel = null;
           elements.activeModelName.textContent = 'No Models Discovered';
         }
         renderModelDropdown();
       }
     } catch (e) {
-      elements.activeModelName.textContent = 'Coordinator Offline';
+      if (!modelSwitchPending && revision === modelSelectionRevision) {
+        elements.activeModelName.textContent = 'Coordinator Offline';
+      }
     }
   }
 
   async function switchActiveModel(modelName) {
-    if (!modelName) return false;
-    activeModel = modelName;
+    if (!modelName || modelSwitchPending) return false;
+    if (activeStreams.size) {
+      showStudioNotice('Wait for the current response to finish before switching models.');
+      return false;
+    }
+    modelSwitchPending = true;
+    modelSelectionRevision++;
     if (elements.activeModelName) {
-      elements.activeModelName.textContent = `Loading ${activeModel}...`;
+      elements.activeModelName.textContent = `Loading ${modelName}...`;
     }
     if (elements.modelDropdownMenu) {
       elements.modelDropdownMenu.classList.remove('active');
     }
     renderModelDropdown();
 
+    let switched = false;
     try {
       const resp = await fetch(getApiUrl('/api/model/switch'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: modelName })
       });
-      if (resp.ok) {
-        if (elements.activeModelName) elements.activeModelName.textContent = activeModel;
-        await fetchModels();
-        await fetchClusterStatus();
-        return true;
+      const result = await resp.json().catch(() => ({}));
+      if (resp.ok && result.active_model === modelName) {
+        activeModel = modelName;
+      } else if (resp.status === 502 && result.error === 'backend_unreachable') {
+        const state = await fetch(getApiUrl('/api/node/state')).then(r => r.json());
+        if (state.running) throw new Error('A node is already running. Check Node Control and try again when the coordinator is ready.');
+
+        activeModel = null;
+        const startResp = await fetch(getApiUrl('/api/node/start'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ role: 'all', model: modelName, peers: '' })
+        });
+        const startResult = await startResp.json().catch(() => ({}));
+        if (!startResp.ok || startResult.status !== 'ok') {
+          throw new Error(startResult.message || 'Could not start Local Mesh.');
+        }
+
+        const deadline = Date.now() + 180000;
+        while (Date.now() < deadline) {
+          const catalogResp = await fetch(getApiUrl('/v1/models'));
+          const catalog = catalogResp.ok ? await catalogResp.json() : {};
+          if (catalog.data?.some(m => m.id === modelName && m.is_active)) {
+            activeModel = modelName;
+            break;
+          }
+          const node = await fetch(getApiUrl('/api/node/state')).then(r => r.json());
+          if (node.running === false) throw new Error('Local Mesh stopped while loading the model. See Node Control for the startup logs.');
+          await new Promise(resolve => setTimeout(resolve, 1000));
+        }
+        if (activeModel !== modelName) throw new Error('The selected model is still loading. Check Node Control for progress.');
+      } else {
+        throw new Error(result.message || result.detail || result.error?.message || 'The coordinator could not load the selected model.');
       }
-      // If coordinator is not yet running, start a local mesh with this model
-      const startResp = await fetch(getApiUrl('/api/node/start'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role: 'all', model: modelName, peers: '' })
-      });
-      if (startResp.ok) {
-        if (elements.activeModelName) elements.activeModelName.textContent = activeModel;
-        setTimeout(() => { fetchModels(); fetchClusterStatus(); }, 1800);
-        return true;
-      }
-      if (elements.activeModelName) elements.activeModelName.textContent = activeModel;
-      return false;
+      switched = true;
+      return true;
     } catch (e) {
       console.error('Error switching model:', e);
-      if (elements.activeModelName) elements.activeModelName.textContent = activeModel;
+      showStudioNotice(e.message || 'Could not switch models.');
       return false;
+    } finally {
+      modelSwitchPending = false;
+      modelSelectionRevision++;
+      if (elements.activeModelName) elements.activeModelName.textContent = activeModel || 'Select a model';
+      renderModelDropdown();
+      if (!switched) fetchModels();
+      fetchClusterStatus();
     }
   }
   window.switchActiveModel = switchActiveModel;
@@ -604,7 +641,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
     }
 
     if (state === 'online_idle' || state === 'online_generating') {
-      if (data.active_model && (elements.activeModelName.textContent === 'Coordinator Offline' || elements.activeModelName.textContent === 'Loading...')) {
+      if (!modelSwitchPending && data.active_model && (elements.activeModelName.textContent === 'Coordinator Offline' || elements.activeModelName.textContent === 'Loading...')) {
         elements.activeModelName.textContent = data.active_model;
         activeModel = data.active_model;
       }
@@ -1724,6 +1761,10 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
   // --- STREAMING INFERENCE ---
   async function handleSendMessage(promptOverride = null) {
+    if (modelSwitchPending) {
+      showStudioNotice('Wait for the selected model to finish loading.');
+      return;
+    }
     // 1. If currently viewed chat is generating, the button acts as "Stop"
     if (activeStreams.has(currentChatId)) {
       stopChatGeneration(currentChatId);
@@ -1785,7 +1826,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
     const numericSessionId = sessionIdForChat(chat);
 
     const payload = {
-      model: activeModel !== 'Loading...' && activeModel !== 'Coordinator Offline' ? activeModel : undefined,
+      model: activeModel && activeModel !== 'Loading...' ? activeModel : undefined,
       messages: formattedMessages,
       max_tokens: chatSettings.maxTokens || maxTokens,
       temperature: chatSettings.temperature,

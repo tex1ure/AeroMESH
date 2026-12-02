@@ -796,7 +796,6 @@ impl LlamaPipelineInstance {
 
         let mut capture_state = Box::new(ActivationCaptureState::default());
 
-        let mut cparams = llama_call!(llama_context_default_params)?;
         let effective_n_ctx = if n_ctx > 0 {
             n_ctx.clamp(512, 131_072)
         } else if let Ok(env_ctx) = std::env::var("AEROMESH_N_CTX") {
@@ -808,16 +807,16 @@ impl LlamaPipelineInstance {
         } else {
             DEFAULT_N_CTX
         };
-        cparams.n_ctx = effective_n_ctx;
-        cparams.n_threads = physical_threads;
-        cparams.n_threads_batch = physical_threads;
-        if !slice_config.is_last_stage {
-            cparams.embeddings = true;
-            cparams.cb_eval = Some(llama_cb_eval_capture);
-            cparams.cb_eval_user_data = capture_state.as_mut() as *mut _ as *mut c_void;
-        }
-
-        let ctx = llama_call!(llama_init_from_model, model, cparams)?;
+        let capture = (!slice_config.is_last_stage).then_some((
+            llama_cb_eval_capture as crate::llama_ffi::GgmlBackendSchedEvalCallback,
+            capture_state.as_mut() as *mut _ as *mut c_void,
+        ));
+        // The model and boxed callback state are retained by the pipeline instance.
+        let ctx = unsafe {
+            LLAMA
+                .require()?
+                .init_context(model, effective_n_ctx, physical_threads, capture)
+        };
         if ctx.is_null() {
             llama_call!(llama_model_free, model)?;
             bail!(
@@ -859,7 +858,7 @@ impl LlamaPipelineInstance {
             layers = %format!("{}..={}", slice_config.layer_start, slice_config.layer_end),
             hidden_dim = hidden_dim,
             total_layers = total_layers,
-            n_ctx = cparams.n_ctx,
+            n_ctx = effective_n_ctx,
             n_threads = physical_threads,
             gpu_layers = mparams.n_gpu_layers,
             "✅ Loaded native llama.cpp pipeline context instance with penalty sampler & full CUDA offload"
@@ -873,7 +872,7 @@ impl LlamaPipelineInstance {
             slice_config,
             hidden_dim,
             total_layers,
-            n_ctx: cparams.n_ctx as usize,
+            n_ctx: effective_n_ctx as usize,
             sampling,
             sampling_is_reasoning,
             capture_state,

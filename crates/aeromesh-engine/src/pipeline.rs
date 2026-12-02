@@ -153,6 +153,7 @@ pub struct PipelineWorkerService {
     pub slice_config: LayerSliceConfig,
     pub instance: Arc<Mutex<LlamaPipelineInstance>>,
     pub key_state: Arc<ClusterKeyState>,
+    managed_model: bool,
 }
 
 /// Resolves the configured GPU offload layer count from `AEROMESH_NGL`,
@@ -211,6 +212,7 @@ impl PipelineWorkerService {
             slice_config,
             instance: Arc::new(Mutex::new(instance)),
             key_state,
+            managed_model: false,
         })
     }
 
@@ -234,6 +236,7 @@ impl PipelineWorkerService {
         if host == "0.0.0.0" || host == "127.0.0.1" {
             let instance_clone = self.instance.clone();
             let shm_port = port;
+            let managed_model = self.managed_model;
             tokio::spawn(async move {
                 // Poll for SHM channel creation by coordinator
                 for _ in 0..60 {
@@ -252,12 +255,15 @@ impl PipelineWorkerService {
                                     }
 
                                     // Dynamic model hot-swap on dimension mismatch
-                                    if frame.header.hidden_dim as usize != inst.hidden_dim {
-                                        let _ = hot_swap_worker_model(
+                                    if frame.header.hidden_dim as usize != inst.hidden_dim
+                                        && (managed_model || hot_swap_worker_model(
                                             &mut inst,
                                             frame.header.hidden_dim,
                                             frame.header.layer_index,
-                                        );
+                                        ).is_err())
+                                    {
+                                        warn!("Worker model does not match the incoming SHM activation");
+                                        continue;
                                     }
 
                                     let total_elements = match (seq_len as usize)
@@ -1078,6 +1084,12 @@ pub enum CoordinatorStatus {
     Closed,
 }
 
+pub(crate) struct LocalMeshWorker {
+    instance: Arc<Mutex<LlamaPipelineInstance>>,
+    model_path: PathBuf,
+    gpu_layers: i32,
+}
+
 pub struct PipelineCoordinatorClient {
     pub model_path: PathBuf,
     pub local_slice: LayerSliceConfig,
@@ -1097,6 +1109,7 @@ pub struct PipelineCoordinatorClient {
     pub sampling: Option<SamplingParams>,
     pub abort_flag: Arc<std::sync::atomic::AtomicBool>,
     pub key_state: Arc<ClusterKeyState>,
+    pub(crate) local_worker: Option<LocalMeshWorker>,
 }
 
 impl PipelineCoordinatorClient {
@@ -1196,7 +1209,17 @@ impl PipelineCoordinatorClient {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state,
+            local_worker: None,
         })
+    }
+
+    pub fn attach_local_worker(&mut self, worker: &mut PipelineWorkerService, gpu_layers: i32) {
+        worker.managed_model = true;
+        self.local_worker = Some(LocalMeshWorker {
+            instance: worker.instance.clone(),
+            model_path: worker.model_path.clone(),
+            gpu_layers,
+        });
     }
 
     /// Gracefully shuts down and drops any cached remote worker connection (used on key rotation).
@@ -1303,7 +1326,7 @@ impl PipelineCoordinatorClient {
         }
     }
 
-    pub fn switch_model<P: AsRef<Path>>(&mut self, new_model_path: P) -> Result<()> {
+    pub async fn switch_model<P: AsRef<Path>>(&mut self, new_model_path: P) -> Result<()> {
         let path_ref = new_model_path.as_ref();
         if !path_ref.exists() {
             bail!("Model file not found at {:?}", path_ref);
@@ -1338,6 +1361,23 @@ impl PipelineCoordinatorClient {
         } else {
             path_ref.to_path_buf()
         };
+
+        if self.local_worker.is_some() {
+            let worker_slice = LayerSliceConfig::new(
+                local_slice.layer_end + 1,
+                total_layers - 1,
+                total_layers,
+            )?;
+            let hidden_dim = self.switch_local_model(&target_model_path, path_ref, &local_slice, &worker_slice, ngl)
+                .await?;
+            self.model_path = target_model_path;
+            self.local_slice = local_slice;
+            self.hidden_dim = hidden_dim;
+            self.total_layers = total_layers;
+            self.status = CoordinatorStatus::Ready;
+            info!(model = %self.model_path.display(), "Switched both local mesh stages");
+            return Ok(());
+        }
 
         // Step 2: Attempt two-phase transactional model loading (zero downtime switch)
         let new_instance = match LlamaPipelineInstance::open(
@@ -1400,6 +1440,77 @@ impl PipelineCoordinatorClient {
         );
 
         Ok(())
+    }
+
+    async fn switch_local_model(
+        &mut self,
+        coordinator_path: &Path,
+        worker_path: &Path,
+        coordinator_slice: &LayerSliceConfig,
+        worker_slice: &LayerSliceConfig,
+        ngl: i32,
+    ) -> Result<usize> {
+        let local = self.local_worker.as_mut().context("Missing local mesh worker")?;
+        let mut worker = local.instance.lock().await;
+        let previous_worker_slice = worker.slice_config.clone();
+        let was_ready = self.instance.as_ref().is_some_and(|inst| inst.is_ready()) && worker.is_ready();
+        let n_ctx = self.instance.as_ref().map_or(0, |inst| inst.n_ctx as u32);
+
+        // Free both old stages before allocating either new one. The worker
+        // lock prevents activations from reaching a half-loaded mesh.
+        self.status = CoordinatorStatus::Loading(coordinator_path.to_path_buf());
+        self.transport = None;
+        self.last_rtt_ms = None;
+        drop(self.instance.take());
+        worker.close();
+
+        let load = |coord_path: &Path, coord_slice: &LayerSliceConfig,
+                    work_path: &Path, work_slice: &LayerSliceConfig, layers| {
+            let coord = LlamaPipelineInstance::open(coord_path, coord_slice.clone(), layers, n_ctx)
+                .context("Loading local coordinator stage")?;
+            let work = LlamaPipelineInstance::open(work_path, work_slice.clone(), layers, n_ctx)
+                .context("Loading local worker stage")?;
+            Ok::<_, anyhow::Error>((coord, work))
+        };
+        let load_target = |layers| {
+            load(coordinator_path, coordinator_slice, worker_path, worker_slice, layers)
+        };
+        let result = load_target(ngl).map(|pair| (pair, ngl)).or_else(|error| {
+            if ngl == 0 {
+                return Err(error);
+            }
+            warn!(%error, "Local mesh GPU load failed; retrying with CPU layers");
+            load_target(0).map(|pair| (pair, 0)).context(error)
+        });
+        match result {
+            Ok(((coord, new_worker), loaded_ngl)) => {
+                let hidden_dim = coord.hidden_dim;
+                self.instance = Some(coord);
+                *worker = new_worker;
+                local.model_path = worker_path.to_path_buf();
+                local.gpu_layers = loaded_ngl;
+                Ok(hidden_dim)
+            }
+            Err(error) => {
+                if was_ready {
+                    match load(&self.model_path, &self.local_slice, &local.model_path,
+                               &previous_worker_slice, local.gpu_layers) {
+                        Ok((coord, restored_worker)) => {
+                            self.instance = Some(coord);
+                            *worker = restored_worker;
+                            self.status = CoordinatorStatus::Ready;
+                            return Err(error.context("Could not switch models. Restored the previous model"));
+                        }
+                        Err(restore_error) => {
+                            self.status = CoordinatorStatus::Failed(restore_error.to_string());
+                            return Err(error.context(format!("Could not restore the previous model: {restore_error:#}")));
+                        }
+                    }
+                }
+                self.status = CoordinatorStatus::Failed(error.to_string());
+                Err(error)
+            }
+        }
     }
 
     pub async fn ensure_connected(&mut self) -> Result<()> {
@@ -2075,6 +2186,7 @@ mod tests_pipeline_safety {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: Arc::new(ClusterKeyState::from_env()),
+            local_worker: None,
         };
 
         assert!(!client.is_ready());
@@ -2101,6 +2213,7 @@ mod tests_pipeline_safety {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: Arc::new(ClusterKeyState::from_env()),
+            local_worker: None,
         };
 
         let res = client
@@ -2114,8 +2227,8 @@ mod tests_pipeline_safety {
         assert!(err_msg.contains("Model pipeline is unavailable (load failed:"));
     }
 
-    #[test]
-    fn test_switch_model_invalid_path_preserves_old_model() {
+    #[tokio::test]
+    async fn test_switch_model_invalid_path_preserves_old_model() {
         let mut client = PipelineCoordinatorClient {
             model_path: PathBuf::from("models/mock_stage1.gguf"),
             local_slice: LayerSliceConfig::new(0, 0, 1).unwrap(),
@@ -2131,9 +2244,10 @@ mod tests_pipeline_safety {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: Arc::new(ClusterKeyState::from_env()),
+            local_worker: None,
         };
 
-        let res = client.switch_model("completely_non_existent_model_file.gguf");
+        let res = client.switch_model("completely_non_existent_model_file.gguf").await;
         assert!(res.is_err(), "switch_model must fail on non-existent file");
         // Old model instance must NOT have been taken or closed
         assert!(client.instance.is_some(), "Instance must still be present");
@@ -2161,6 +2275,7 @@ mod tests_pipeline_safety {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: Arc::new(ClusterKeyState::from_env()),
+            local_worker: None,
         };
         assert_eq!(client_with_instance.n_ctx(), 512);
 
@@ -2179,6 +2294,7 @@ mod tests_pipeline_safety {
             sampling: None,
             abort_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             key_state: Arc::new(ClusterKeyState::from_env()),
+            local_worker: None,
         };
         assert_eq!(client_without_instance.n_ctx(), 4096);
     }

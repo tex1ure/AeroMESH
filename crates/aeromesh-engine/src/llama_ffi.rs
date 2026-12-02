@@ -110,15 +110,14 @@ pub type GgmlBackendSchedEvalCallback =
     extern "C" fn(tensor: *mut GgmlTensor, ask: bool, user_data: *mut c_void) -> bool;
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct LlamaContextParams {
+struct LlamaContextParams<const OUTPUT_LIMIT_FIELDS: usize> {
     pub n_ctx: u32,
     pub n_batch: u32,
     pub n_ubatch: u32,
     pub n_seq_max: u32,
     pub n_rs_seq: u32,
     pub n_outputs_max: u32,
-    pub n_outputs_max_per_seq: u32,
+    n_outputs_max_per_seq: [u32; OUTPUT_LIMIT_FIELDS],
     pub n_threads: i32,
     pub n_threads_batch: i32,
     pub ctx_type: i32,
@@ -151,6 +150,19 @@ pub struct LlamaContextParams {
     pub ctx_other: *mut LlamaContext,
 }
 
+struct ContextFunctions<const OUTPUT_LIMIT_FIELDS: usize> {
+    defaults: unsafe extern "C" fn() -> LlamaContextParams<OUTPUT_LIMIT_FIELDS>,
+    init: unsafe extern "C" fn(
+        *mut LlamaModel,
+        LlamaContextParams<OUTPUT_LIMIT_FIELDS>,
+    ) -> *mut LlamaContext,
+}
+
+enum ContextApi {
+    B10217(ContextFunctions<0>),
+    B10499(ContextFunctions<1>),
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct LlamaSamplerChainParams {
@@ -160,10 +172,6 @@ pub struct LlamaSamplerChainParams {
 pub type LlamaLogCallback = extern "C" fn(level: i32, text: *const c_char, user_data: *mut c_void);
 
 /// A fully resolved set of llama.cpp entry points.
-///
-/// Trailing-pointer member: adding new symbols only appends fields, so the
-/// layout is stable and every field is initialised via `::default()` (which
-/// requires `T: Sized`) in the struct literal below.
 #[allow(non_snake_case)]
 pub struct LlamaApi {
     pub llama_backend_init: unsafe extern "C" fn(),
@@ -176,11 +184,7 @@ pub struct LlamaApi {
     ) -> *mut LlamaModel,
     pub llama_model_free: unsafe extern "C" fn(model: *mut LlamaModel),
 
-    pub llama_context_default_params: unsafe extern "C" fn() -> LlamaContextParams,
-    pub llama_init_from_model: unsafe extern "C" fn(
-        model: *mut LlamaModel,
-        params: LlamaContextParams,
-    ) -> *mut LlamaContext,
+    context: ContextApi,
     pub llama_free: unsafe extern "C" fn(ctx: *mut LlamaContext),
 
     pub llama_model_get_vocab: unsafe extern "C" fn(model: *const LlamaModel) -> *const LlamaVocab,
@@ -357,14 +361,27 @@ unsafe fn resolve_from(handle: *mut c_void) -> Result<LlamaApi, String> {
         Ok(unsafe { std::mem::transmute_copy::<*const c_void, T>(&p) })
     }
 
+    // Upstream dd1ea52433 added this export and n_outputs_max_per_seq together.
+    // Both context functions pass the struct by value, so resolve them as a pair.
+    let context = if unsafe { ptr(handle, "llama_sampler_copy") }.is_ok() {
+        ContextApi::B10499(ContextFunctions {
+            defaults: unsafe { take(handle, "llama_context_default_params")? },
+            init: unsafe { take(handle, "llama_init_from_model")? },
+        })
+    } else {
+        ContextApi::B10217(ContextFunctions {
+            defaults: unsafe { take(handle, "llama_context_default_params")? },
+            init: unsafe { take(handle, "llama_init_from_model")? },
+        })
+    };
+
     Ok(LlamaApi {
         llama_backend_init: unsafe { take(handle, "llama_backend_init")? },
         llama_backend_free: unsafe { take(handle, "llama_backend_free")? },
         llama_model_default_params: unsafe { take(handle, "llama_model_default_params")? },
         llama_model_load_from_file: unsafe { take(handle, "llama_model_load_from_file")? },
         llama_model_free: unsafe { take(handle, "llama_model_free")? },
-        llama_context_default_params: unsafe { take(handle, "llama_context_default_params")? },
-        llama_init_from_model: unsafe { take(handle, "llama_init_from_model")? },
+        context,
         llama_free: unsafe { take(handle, "llama_free")? },
         llama_model_get_vocab: unsafe { take(handle, "llama_model_get_vocab")? },
         llama_model_n_embd: unsafe { take(handle, "llama_model_n_embd")? },
@@ -587,6 +604,45 @@ impl LlamaHandle {
     /// the engine's `anyhow`-based code.
     pub fn require(&self) -> anyhow::Result<&'static LlamaApi> {
         api().map_err(|e| anyhow::anyhow!(e))
+    }
+}
+
+impl LlamaApi {
+    /// The model and callback data must remain valid until the context is freed.
+    pub(crate) unsafe fn init_context(
+        &self,
+        model: *mut LlamaModel,
+        n_ctx: u32,
+        n_threads: i32,
+        capture: Option<(GgmlBackendSchedEvalCallback, *mut c_void)>,
+    ) -> *mut LlamaContext {
+        unsafe fn init<const N: usize>(
+            functions: &ContextFunctions<N>,
+            model: *mut LlamaModel,
+            n_ctx: u32,
+            n_threads: i32,
+            capture: Option<(GgmlBackendSchedEvalCallback, *mut c_void)>,
+        ) -> *mut LlamaContext {
+            let mut params = unsafe { (functions.defaults)() };
+            params.n_ctx = n_ctx;
+            params.n_threads = n_threads;
+            params.n_threads_batch = n_threads;
+            if let Some((callback, data)) = capture {
+                params.embeddings = true;
+                params.cb_eval = Some(callback);
+                params.cb_eval_user_data = data;
+            }
+            unsafe { (functions.init)(model, params) }
+        }
+
+        match &self.context {
+            ContextApi::B10217(functions) => unsafe {
+                init(functions, model, n_ctx, n_threads, capture)
+            },
+            ContextApi::B10499(functions) => unsafe {
+                init(functions, model, n_ctx, n_threads, capture)
+            },
+        }
     }
 }
 
@@ -891,7 +947,7 @@ mod tests {
             "duplicate symbol names in the list"
         );
 
-        // Every name the resolver looks up must be a real field of `LlamaApi`.
+        // Entries resolved directly on LlamaApi must have matching fields.
         // Referencing each as a field forces a compile error if a field is
         // renamed but the resolver list is not updated — the failure mode that
         // would otherwise surface only at runtime as a missing symbol.
@@ -911,8 +967,6 @@ mod tests {
             llama_model_default_params,
             llama_model_load_from_file,
             llama_model_free,
-            llama_context_default_params,
-            llama_init_from_model,
             llama_free,
             llama_model_get_vocab,
             llama_model_n_embd,
@@ -950,6 +1004,30 @@ mod tests {
             llama_synchronize,
             llama_log_set,
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn context_defaults_match_native_runtime() {
+        let api = match api() {
+            Ok(api) => api,
+            Err(e) if std::env::var_os("LLAMA_LIB_DIR").is_some() => panic!("{e}"),
+            Err(_) => return,
+        };
+        fn check<const N: usize>(functions: &ContextFunctions<N>) {
+            let params = unsafe { (functions.defaults)() };
+            assert_eq!(
+                params.ctx_type, 0,
+                "default context must be a standard context"
+            );
+            assert_eq!(params.n_threads, params.n_threads_batch);
+            assert!(params.n_threads > 0);
+        }
+
+        match &api.context {
+            ContextApi::B10217(functions) => check(functions),
+            ContextApi::B10499(functions) => check(functions),
+        }
     }
 
     #[test]

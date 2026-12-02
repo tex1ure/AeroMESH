@@ -939,8 +939,8 @@ async def get_models():
         pass
 
     # Coordinator offline: fall back to a local disk scan. The response shape
-    # matches API_REFERENCE.md (id/object/created/owned_by/is_active) so the UI
-    # can still mark the active model. Only the basename is exposed: absolute
+    # matches API_REFERENCE.md (id/object/created/owned_by/is_active).
+    # Only the basename is exposed: absolute
     # local paths are not the client's business.
     local_models = []
     seen_names = set()
@@ -961,7 +961,7 @@ async def get_models():
                 "object": "model",
                 "created": mtime,
                 "owned_by": "local_disk",
-                "is_active": len(local_models) == 0,  # first discovered is the assumed active one
+                "is_active": False,
             })
 
     return {
