@@ -1619,9 +1619,7 @@ def test_pairing_release_outgoing_join_revokes_host_at_publish_without_blocking_
     monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
     monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "127.0.0.1")
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        host_port = s.getsockname()[1]
+    host_port = _reserve_loopback_port()
 
     async def _run():
         mgr = gateway_app.ClusterPairingManager()
@@ -2050,9 +2048,7 @@ def test_pairing_release_outgoing_join_revokes_host_at_publish_without_blocking_
     monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
     monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "127.0.0.1")
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        host_port = s.getsockname()[1]
+    host_port = _reserve_loopback_port()
 
     async def _run():
         mgr = gateway_app.ClusterPairingManager()
@@ -2845,3 +2841,343 @@ def test_model_download_redirects_stream_final_response(monkeypatch, tmp_path):
     err_text = task_err.get("error") or ""
     assert "hf_never_leak_me" not in err_text
     assert "leak_check_sig" not in err_text
+
+
+def _reserve_loopback_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+SHARED_V2_HOST_METADATA = {
+    "node_name": "Studio-Alpha-Node",
+    "gpu": "NVIDIA RTX 4060",
+    "wifi_ip": "192.168.10.25",
+    "tailscale_ip": "100.64.10.25",
+    "worker_endpoint": "100.64.10.25:50052",
+    "models": [
+        "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        "Llama-3.2-3B-日本語-Q4_K_M.gguf",
+    ],
+}
+
+
+def test_pairing_inventory_public_challenge_and_probe(monkeypatch, tmp_path):
+    import json as _json
+
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "192.168.10.25")
+    monkeypatch.setattr(gateway_app, "get_tailscale_ip", lambda: "100.64.10.25")
+    monkeypatch.setattr(gateway_app, "_local_node_name", lambda: "Secret-Workstation-Name")
+    monkeypatch.setattr(gateway_app, "get_gpu_summary", lambda: "NVIDIA RTX 4090 24GB")
+    monkeypatch.setattr(
+        gateway_app,
+        "_local_llm_models",
+        lambda: ["Private-Confidential-Model-Q4_K_M.gguf"],
+    )
+
+    host_port = _reserve_loopback_port()
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=host_port)
+        port = st["session"]["port"]
+        try:
+            rd, wr = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                init_msg = _json.loads((await rd.readline()).decode("utf-8"))
+                assert set(init_msg.keys()) == {
+                    "ok",
+                    "op",
+                    "protocol",
+                    "version",
+                    "session_id",
+                    "host_id",
+                    "pB",
+                    "transport_scope",
+                    "expires_in",
+                }
+                assert init_msg["host_id"] == gateway_app._opaque_pair_host_id(init_msg["session_id"])
+                assert "Secret-Workstation-Name" not in _json.dumps(init_msg)
+                assert "Private-Confidential" not in _json.dumps(init_msg)
+
+                wr.write(b'{"op": "probe"}\n')
+                await wr.drain()
+                probe_reply = _json.loads((await rd.readline()).decode("utf-8"))
+                assert set(probe_reply.keys()) == {
+                    "ok",
+                    "protocol",
+                    "version",
+                    "pair_port",
+                    "expires_in",
+                    "transport_scope",
+                }
+                assert probe_reply["pair_port"] == port
+            finally:
+                wr.close()
+                await wr.wait_closed()
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_pairing_inventory_valid_with_protected_metadata(monkeypatch, tmp_path):
+    import json as _json
+
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "192.168.10.25")
+    monkeypatch.setattr(gateway_app, "get_tailscale_ip", lambda: "100.64.10.25")
+    monkeypatch.setattr(gateway_app, "_local_node_name", lambda: SHARED_V2_HOST_METADATA["node_name"])
+    monkeypatch.setattr(gateway_app, "get_gpu_summary", lambda: SHARED_V2_HOST_METADATA["gpu"])
+    monkeypatch.setattr(gateway_app, "_local_llm_models", lambda: list(SHARED_V2_HOST_METADATA["models"]))
+
+    # Also verify shared v2 plaintext fixture round-trip compatibility.
+    shared_pt = gateway_app._budget_sealed_finish_plaintext(
+        "shared-sid",
+        "z" * 64,
+        gateway_app._secret_fingerprint("z" * 64),
+        4,
+        "host-shared",
+        SHARED_V2_HOST_METADATA,
+    )
+    parsed_shared = gateway_app._extract_authenticated_host_metadata(_json.loads(shared_pt), "10.0.0.9")
+    assert parsed_shared["node_name"] == SHARED_V2_HOST_METADATA["node_name"]
+    assert parsed_shared["worker_endpoint"] == SHARED_V2_HOST_METADATA["worker_endpoint"]
+    assert parsed_shared["models"] == SHARED_V2_HOST_METADATA["models"]
+
+    host_port = _reserve_loopback_port()
+
+    async def _run():
+        host_mgr = gateway_app.ClusterPairingManager()
+        monkeypatch.setattr(gateway_app, "pairing_manager", host_mgr)
+        st = await host_mgr.start(bind_host="127.0.0.1", preferred_port=host_port)
+        port = st["session"]["port"]
+        pin = st["session"]["pin"]
+        try:
+            res = await gateway_app._join_pairing_host(
+                host_raw=f"127.0.0.1:{port}",
+                pin_raw=pin,
+            )
+            assert res["status"] == "paired"
+            assert res["paired_with"] == SHARED_V2_HOST_METADATA["node_name"]
+            peers = gateway_app.load_paired_peers()
+            assert len(peers) >= 1
+            peer = peers[0]
+            assert peer["node_name"] == SHARED_V2_HOST_METADATA["node_name"]
+            assert peer["worker_endpoint"] == SHARED_V2_HOST_METADATA["worker_endpoint"]
+            assert peer["models"] == SHARED_V2_HOST_METADATA["models"]
+            assert peer["cluster_fingerprint"] == gateway_app._secret_fingerprint(
+                os.environ["AEROMESH_WORKER_SECRET"]
+            )
+        finally:
+            await host_mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_pairing_inventory_invalid_proof_revoked_and_tampered_ciphertext(monkeypatch, tmp_path):
+    import json as _json
+    import pairing_pake as pp
+
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "_local_node_name", lambda: "Sensitive-Host")
+    monkeypatch.setattr(gateway_app, "_local_llm_models", lambda: ["Sensitive-Model.gguf"])
+
+    host_port = _reserve_loopback_port()
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=host_port)
+        port = st["session"]["port"]
+        pin = st["session"]["pin"]
+        wrong_pin = "000000" if pin != "000000" else "111111"
+        try:
+            # 1. Invalid proof releases zero metadata and fails.
+            with pytest.raises(PermissionError):
+                await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{port}", pin_raw=wrong_pin)
+            assert gateway_app.load_paired_peers() == []
+
+            # 2. Revoked invite releases zero metadata.
+            await mgr.stop()
+            with pytest.raises(Exception):
+                await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{port}", pin_raw=pin)
+            assert gateway_app.load_paired_peers() == []
+        finally:
+            await mgr.stop()
+
+        # 3. Tampered PAIR_FINISH ciphertext rejects before persisting secret or peer.
+        monkeypatch.setenv("AEROMESH_WORKER_SECRET", "original-secret-stays-intact-1234")
+        async def _tampered_server(rd, wr):
+            sid = "sid-tamper"
+            hid = gateway_app._opaque_pair_host_id(sid)
+            hs = pp.Spake2HostSession(hid, sid, "654321")
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_INIT",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": sid,
+                "host_id": hid,
+                "pB": hs.public_message_bytes().hex(),
+                "transport_scope": "lan",
+                "expires_in": 180,
+            }) + "\n").encode("utf-8"))
+            await wr.drain()
+            msg = _json.loads((await rd.readline()).decode("utf-8"))
+            ch, nonce, ct = hs.finish_and_seal(
+                msg["joiner_id"],
+                bytes.fromhex(msg["pA"]),
+                bytes.fromhex(msg["confirm_joiner"]),
+                b'{"worker_secret":"' + b"x" * 64 + b'"}',
+            )
+            bad_ct = bytes([ct[0] ^ 0xFF]) + ct[1:]
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_FINISH",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": sid,
+                "confirm_host": ch.hex(),
+                "nonce": nonce.hex(),
+                "ciphertext": bad_ct.hex(),
+            }) + "\n").encode("utf-8"))
+            await wr.drain()
+            wr.close()
+
+        srv = await asyncio.start_server(_tampered_server, "127.0.0.1", 0)
+        bad_port = srv.sockets[0].getsockname()[1]
+        try:
+            with pytest.raises(ValueError, match="cryptographic verification failed"):
+                await gateway_app._join_pairing_host(
+                    host_raw=f"127.0.0.1:{bad_port}",
+                    pin_raw="654321",
+                )
+            assert os.environ["AEROMESH_WORKER_SECRET"] == "original-secret-stays-intact-1234"
+            assert gateway_app.load_paired_peers() == []
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_pairing_inventory_large_unicode_within_frame_cap(monkeypatch, tmp_path):
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "192.168.10.25")
+    monkeypatch.setattr(gateway_app, "get_tailscale_ip", lambda: "100.64.10.25")
+    monkeypatch.setattr(gateway_app, "_local_node_name", lambda: "Unicode-Host-日本語")
+    unicode_models = [
+        f"モデル-🚀-{i:03d}-{'あいうえお'*12}-Q4_K_M.gguf"
+        for i in range(150)
+    ]
+    monkeypatch.setattr(gateway_app, "_local_llm_models", lambda: unicode_models)
+
+    host_port = _reserve_loopback_port()
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        monkeypatch.setattr(gateway_app, "pairing_manager", mgr)
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=host_port)
+        port = st["session"]["port"]
+        pin = st["session"]["pin"]
+        try:
+            res = await gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{port}", pin_raw=pin)
+            assert res["status"] == "paired"
+            peers = gateway_app.load_paired_peers()
+            assert len(peers) == 1
+            models = peers[0]["models"]
+            assert 1 <= len(models) <= 100
+            for m in models:
+                assert m in unicode_models
+                assert m.endswith(".gguf")
+        finally:
+            await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_pairing_inventory_legacy_v2_finish_and_discovery(monkeypatch, tmp_path):
+    import json as _json
+    import pairing_pake as pp
+
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+
+    async def _run():
+        # Legacy v2 host emits no host_metadata object in PAIR_FINISH.
+        async def _legacy_v2_server(rd, wr):
+            sid = "sid-legacy-v2"
+            hid = gateway_app._opaque_pair_host_id(sid)
+            hs = pp.Spake2HostSession(hid, sid, "246810")
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_INIT",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": sid,
+                "host_id": hid,
+                "pB": hs.public_message_bytes().hex(),
+                "transport_scope": "lan",
+                "expires_in": 120,
+            }) + "\n").encode("utf-8"))
+            await wr.drain()
+            first = _json.loads((await rd.readline()).decode("utf-8"))
+            if first.get("op") == "probe":
+                wr.write((_json.dumps({
+                    "ok": True,
+                    "protocol": "aeromesh-pair-v2",
+                    "version": 2,
+                    "pair_port": srv_port,
+                    "expires_in": 120,
+                    "transport_scope": "lan",
+                }) + "\n").encode("utf-8"))
+                await wr.drain()
+                wr.close()
+                return
+            ch, nonce, ct = hs.finish_and_seal(
+                first["joiner_id"],
+                bytes.fromhex(first["pA"]),
+                bytes.fromhex(first["confirm_joiner"]),
+                _json.dumps({"worker_secret": "7" * 64, "key_epoch": 2}).encode("utf-8"),
+            )
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_FINISH",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": sid,
+                "confirm_host": ch.hex(),
+                "nonce": nonce.hex(),
+                "ciphertext": ct.hex(),
+            }) + "\n").encode("utf-8"))
+            await wr.drain()
+            wr.close()
+
+        srv = await asyncio.start_server(_legacy_v2_server, "127.0.0.1", 0)
+        srv_port = srv.sockets[0].getsockname()[1]
+        try:
+            card = await gateway_app._probe_pair_candidate("127.0.0.1", "Wi-Fi LAN", port=srv_port)
+            assert card is not None
+            assert card["host"] == "127.0.0.1"
+            assert card["port"] == srv_port
+            assert card["gpu"] == "GPU / CPU"
+            assert card["cluster_fingerprint"] == ""
+            assert card["node_name"] == "AeroMesh Host (127.0.0.1)"
+
+            res = await gateway_app._join_pairing_host(
+                host_raw=f"127.0.0.1:{srv_port}",
+                pin_raw="246810",
+            )
+            assert res["status"] == "paired"
+            peers = gateway_app.load_paired_peers()
+            assert peers[0]["node_name"] == "AeroMesh-Host"
+            assert peers[0]["gpu"] == "GPU / CPU"
+            assert peers[0]["worker_endpoint"] == "127.0.0.1:50052"
+            assert peers[0]["models"] == []
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())

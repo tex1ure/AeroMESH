@@ -3837,6 +3837,211 @@ def _local_llm_models() -> list:
     return models
 
 
+PAIR_MAX_HOST_MODELS = 100
+
+
+def _opaque_pair_host_id(session_id: str) -> str:
+    digest = hashlib.sha256(f"aeromesh-pair-host|{session_id}".encode("utf-8")).hexdigest()[:16]
+    return f"host-{digest}"
+
+
+def _bound_pair_str(val: object, max_chars: int, default: str = "") -> str:
+    s = str(val or "").strip()
+    return s[:max_chars] if s else default
+
+
+def _sanitize_model_basenames(raw_models) -> list[str]:
+    if not isinstance(raw_models, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw_models:
+        if not isinstance(item, str):
+            continue
+        base = os.path.basename(item.strip())
+        if not base or "/" in base or "\\" in base or ".." in base or any(ord(c) < 32 for c in base):
+            continue
+        bounded = base[:255]
+        if bounded not in seen:
+            seen.add(bounded)
+            out.append(bounded)
+        if len(out) >= PAIR_MAX_HOST_MODELS:
+            break
+    return out
+
+
+def _capture_host_metadata_snapshot() -> dict:
+    wifi_ip = get_local_wifi_ip()
+    ts_ip = get_tailscale_ip()
+    return {
+        "node_name": _bound_pair_str(_local_node_name(), 80, "AeroMesh-Host"),
+        "gpu": _bound_pair_str(get_gpu_summary(), 120, "GPU / CPU"),
+        "wifi_ip": _bound_pair_str(wifi_ip, 64, "127.0.0.1"),
+        "tailscale_ip": _bound_pair_str(ts_ip, 64, "Not Connected"),
+        "worker_endpoint": _bound_pair_str(_preferred_worker_endpoint(wifi_ip, ts_ip), 128, "127.0.0.1:50052"),
+        "models": _sanitize_model_basenames(_local_llm_models()),
+    }
+
+
+def _pair_finish_line_bytes(envelope: dict) -> bytes:
+    return (json.dumps(envelope, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _fit_models_to_budget(models: list[str], measure_line) -> int:
+    lo, hi = 0, len(models)
+    best = -1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if measure_line(mid) <= PAIR_MAX_LINE_BYTES:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _budget_sealed_finish_plaintext(
+    session_id: str,
+    secret: str,
+    fp: str,
+    key_epoch: int,
+    host_id: str,
+    host_metadata: dict,
+    *,
+    max_line_bytes: int = PAIR_MAX_LINE_BYTES,
+) -> bytes:
+    """Serialize PAIR_FINISH plaintext with whole model names trimmed to fit the 16 KiB frame cap."""
+    models = _sanitize_model_basenames(host_metadata.get("models"))
+    base_meta = {
+        "node_name": _bound_pair_str(host_metadata.get("node_name"), 80, "AeroMesh-Host"),
+        "gpu": _bound_pair_str(host_metadata.get("gpu"), 120, "GPU / CPU"),
+        "wifi_ip": _bound_pair_str(host_metadata.get("wifi_ip"), 64, "127.0.0.1"),
+        "tailscale_ip": _bound_pair_str(host_metadata.get("tailscale_ip"), 64, "Not Connected"),
+        "worker_endpoint": _bound_pair_str(host_metadata.get("worker_endpoint"), 128, "127.0.0.1:50052"),
+    }
+
+    def _build_pt(model_count: int) -> tuple[bytes, int]:
+        meta = dict(base_meta)
+        meta["models"] = models[:model_count]
+        pt = json.dumps(
+            {
+                "worker_secret": secret,
+                "cluster_fingerprint": fp,
+                "key_epoch": key_epoch,
+                "host_id": host_id,
+                "host_metadata": meta,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        probe_env = {
+            "ok": True,
+            "op": "PAIR_FINISH",
+            "protocol": PAIR_PROTOCOL_V2,
+            "version": PAIR_PROTOCOL_VERSION,
+            "session_id": session_id,
+            "confirm_host": "0" * 64,
+            "nonce": "0" * 24,
+            "ciphertext": "0" * ((len(pt) + 16) * 2),
+        }
+        return pt, len(_pair_finish_line_bytes(probe_env))
+
+    lo, hi = 0, len(models)
+    best_pt: Optional[bytes] = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        pt, line_len = _build_pt(mid)
+        if line_len <= max_line_bytes:
+            best_pt = pt
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if best_pt is None:
+        raise ValueError("Sealed PAIR_FINISH payload exceeds 16 KiB limit.")
+    return best_pt
+
+
+def _validate_worker_endpoint(raw_ep: str, fallback_host: str) -> str:
+    ep = str(raw_ep or "").strip()
+    if not ep or ep.startswith("127.0.0.1"):
+        return f"{fallback_host}:50052"
+    if len(ep) > 128 or any(c.isspace() or ord(c) < 32 for c in ep):
+        raise ValueError("Invalid authenticated worker_endpoint.")
+    if ":" not in ep:
+        raise ValueError("Authenticated worker_endpoint missing port.")
+    host_part, port_part = ep.rsplit(":", 1)
+    try:
+        port_num = int(port_part)
+    except ValueError as exc:
+        raise ValueError("Invalid port in authenticated worker_endpoint.") from exc
+    if not host_part or not (1 <= port_num <= 65535):
+        raise ValueError("Invalid host or port in authenticated worker_endpoint.")
+    return ep
+
+
+def _extract_authenticated_host_metadata(payload: dict, connected_host: str) -> dict:
+    raw_meta = payload.get("host_metadata")
+    if raw_meta is None:
+        return {
+            "node_name": "AeroMesh-Host",
+            "gpu": "GPU / CPU",
+            "wifi_ip": _bound_pair_str(connected_host, 64, connected_host),
+            "tailscale_ip": "Not Connected",
+            "worker_endpoint": f"{connected_host}:50052",
+            "models": [],
+        }
+    if not isinstance(raw_meta, dict):
+        raise ValueError("Authenticated host_metadata must be a JSON object.")
+
+    for key in ("node_name", "gpu", "wifi_ip", "tailscale_ip", "worker_endpoint"):
+        val = raw_meta.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"Authenticated host_metadata.{key} must be a string.")
+
+    raw_models = raw_meta.get("models")
+    models_out: list[str] = []
+    if raw_models is not None:
+        if not isinstance(raw_models, list):
+            raise ValueError("Authenticated host_metadata.models must be an array.")
+        seen = set()
+        for item in raw_models:
+            if not isinstance(item, str):
+                raise ValueError("Authenticated host_metadata.models entries must be strings.")
+            name = item.strip()
+            if (
+                not name
+                or len(name) > 255
+                or "/" in name
+                or "\\" in name
+                or ".." in name
+                or any(ord(c) < 32 for c in name)
+            ):
+                raise ValueError("Authenticated host_metadata.models contains invalid model name.")
+            if name not in seen:
+                seen.add(name)
+                models_out.append(name)
+            if len(models_out) >= PAIR_MAX_HOST_MODELS:
+                break
+
+    wifi_raw = (raw_meta.get("wifi_ip") or "").strip()
+    wifi_ip = _bound_pair_str(
+        connected_host if not wifi_raw or wifi_raw == "127.0.0.1" else wifi_raw,
+        64,
+        connected_host,
+    )
+    ts_ip = _bound_pair_str(raw_meta.get("tailscale_ip"), 64, "Not Connected")
+    worker_ep = _validate_worker_endpoint(raw_meta.get("worker_endpoint") or "", connected_host)
+
+    return {
+        "node_name": _bound_pair_str(raw_meta.get("node_name"), 80, "AeroMesh-Host"),
+        "gpu": _bound_pair_str(raw_meta.get("gpu"), 120, "GPU / CPU"),
+        "wifi_ip": wifi_ip,
+        "tailscale_ip": ts_ip,
+        "worker_endpoint": worker_ep,
+        "models": models_out,
+    }
+
+
 def _preferred_worker_endpoint(wifi_ip: str, ts_ip: str) -> str:
     if ts_ip and ts_ip not in ("Not Connected", "Local") and "." in ts_ip:
         return f"{ts_ip}:50052"
@@ -3856,7 +4061,7 @@ async def _pair_read_json_line(reader: asyncio.StreamReader) -> dict:
 
 
 async def _pair_write_json_line(writer: asyncio.StreamWriter, payload: dict) -> None:
-    raw = (json.dumps(payload) + "\n").encode("utf-8")
+    raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     writer.write(raw)
     await asyncio.wait_for(writer.drain(), timeout=8.0)
 
@@ -3874,6 +4079,7 @@ class _PairInviteSession:
         captured_key_epoch: int,
         attempt_lock: Optional[asyncio.Lock] = None,
         closed_event: Optional[asyncio.Event] = None,
+        host_metadata: Optional[dict] = None,
     ):
         self.pin = pin
         self.port = port
@@ -3882,6 +4088,7 @@ class _PairInviteSession:
         self.deadline = deadline
         self.captured_secret = captured_secret
         self.captured_key_epoch = captured_key_epoch
+        self.host_metadata = dict(host_metadata) if host_metadata is not None else None
         self.failed_attempts: int = 0
         self.paired_count: int = 0
         self.active: bool = True
@@ -4064,8 +4271,9 @@ class ClusterPairingManager:
             self._last_failed_attempts = 0
             self._last_pin_exhausted = False
 
+            host_metadata = await asyncio.to_thread(_capture_host_metadata_snapshot)
             requested_bind = bind_host if bind_host is not None else "0.0.0.0"
-            resolved_bind, scope = _resolve_pair_bind_host(requested_bind)
+            resolved_bind, scope = _resolve_pair_bind_host(requested_bind, host_metadata["tailscale_ip"])
 
             pin_val = f"{secrets.randbelow(1_000_000):06d}"
             deadline = self._clock() + PAIR_SESSION_TTL_SECS
@@ -4079,6 +4287,7 @@ class ClusterPairingManager:
                 captured_key_epoch=captured_epoch,
                 attempt_lock=asyncio.Lock(),
                 closed_event=asyncio.Event(),
+                host_metadata=host_metadata,
             )
 
             server = None
@@ -4183,7 +4392,10 @@ class ClusterPairingManager:
         finish_payload: dict,
         peer_record: dict,
     ):
-        raw = (json.dumps(finish_payload) + "\n").encode("utf-8")
+        raw = _pair_finish_line_bytes(finish_payload)
+        if len(raw) > PAIR_MAX_LINE_BYTES:
+            self._invalidate_invite(invite)
+            return "write_failed", "PAIR_FINISH frame exceeded 16 KiB limit."
         outcome, detail = self._commit_finish_sync(invite, writer, raw, peer_record, object())
         if outcome in ("committed", "committed_persist_error"):
             try:
@@ -4263,12 +4475,9 @@ class ClusterPairingManager:
                 )
                 return
 
-            wifi_ip = get_local_wifi_ip()
-            ts_ip = get_tailscale_ip()
-            node_name = _local_node_name()
-            gpu = get_gpu_summary()
-            models = _local_llm_models()
-            worker_ep = _preferred_worker_endpoint(wifi_ip, ts_ip)
+            host_metadata = inv.host_metadata
+            if host_metadata is None:
+                host_metadata = await asyncio.to_thread(_capture_host_metadata_snapshot)
             secret = inv.captured_secret
             key_epoch = inv.captured_key_epoch
             fp = _secret_fingerprint(secret)
@@ -4289,11 +4498,12 @@ class ClusterPairingManager:
                     )
                     return
                 session_id = secrets.token_hex(16)
+                host_id = _opaque_pair_host_id(session_id)
                 pin_snapshot = inv.pin
                 expires_in_secs = max(0, int(inv.deadline - self._clock()))
                 pake_session = await asyncio.to_thread(
                     pairing_pake.Spake2HostSession,
-                    node_name,
+                    host_id,
                     session_id,
                     pin_snapshot,
                 )
@@ -4306,15 +4516,8 @@ class ClusterPairingManager:
                     "protocol": PAIR_PROTOCOL_V2,
                     "version": PAIR_PROTOCOL_VERSION,
                     "session_id": session_id,
-                    "host_id": node_name,
+                    "host_id": host_id,
                     "pB": pake_session.public_message_bytes().hex(),
-                    "node_name": node_name,
-                    "gpu": gpu,
-                    "wifi_ip": wifi_ip,
-                    "tailscale_ip": ts_ip,
-                    "worker_endpoint": worker_ep,
-                    "models": models,
-                    "cluster_fingerprint": fp,
                     "transport_scope": inv.transport_scope,
                     "expires_in": expires_in_secs,
                 },
@@ -4335,13 +4538,8 @@ class ClusterPairingManager:
                         "ok": True,
                         "protocol": PAIR_PROTOCOL_V2,
                         "version": PAIR_PROTOCOL_VERSION,
-                        "node_name": node_name,
-                        "gpu": gpu,
-                        "wifi_ip": wifi_ip,
-                        "tailscale_ip": ts_ip,
                         "pair_port": inv.port,
                         "expires_in": max(0, int(inv.deadline - self._clock())),
-                        "cluster_fingerprint": fp,
                         "transport_scope": inv.transport_scope,
                     },
                 )
@@ -4387,14 +4585,14 @@ class ClusterPairingManager:
                 pa_bytes = b""
                 confirm_joiner = b""
 
-            secret_payload = json.dumps(
-                {
-                    "worker_secret": secret,
-                    "cluster_fingerprint": fp,
-                    "key_epoch": key_epoch,
-                    "host_id": node_name,
-                }
-            ).encode("utf-8")
+            secret_payload = _budget_sealed_finish_plaintext(
+                session_id,
+                secret,
+                fp,
+                key_epoch,
+                host_id,
+                host_metadata,
+            )
 
             async with inv.attempt_lock:
                 auth_err = self._authorize_invite_sync(inv)
@@ -4489,6 +4687,9 @@ class ClusterPairingManager:
                 "nonce": nonce.hex(),
                 "ciphertext": ciphertext.hex(),
             }
+            if len(_pair_finish_line_bytes(finish_payload)) > PAIR_MAX_LINE_BYTES:
+                self._invalidate_invite(inv)
+                return
 
             outcome, _ = await self._commit_and_drain(inv, writer, finish_payload, prepared_peer)
             if outcome in ("unavailable", "pin_exhausted"):
@@ -4622,24 +4823,27 @@ async def _join_pairing_host(invite_code: str = "", host_raw: str = "", pin_raw:
         joiner_session = await asyncio.to_thread(pairing_pake.Spake2JoinerSession, my_name, pin_digits)
         pa_bytes, confirm_joiner = joiner_session.start(host_id, session_id, pb_bytes)
 
-        await _pair_write_json_line(
-            writer,
-            {
-                "op": "PAIR_AUTH",
-                "protocol": PAIR_PROTOCOL_V2,
-                "version": PAIR_PROTOCOL_VERSION,
-                "session_id": session_id,
-                "joiner_id": my_name,
-                "pA": pa_bytes.hex(),
-                "confirm_joiner": confirm_joiner.hex(),
-                "node_name": my_name,
-                "gpu": get_gpu_summary(),
-                "wifi_ip": my_wifi,
-                "tailscale_ip": my_ts,
-                "worker_endpoint": _preferred_worker_endpoint(my_wifi, my_ts),
-                "models": _local_llm_models(),
-            },
+        my_models = _sanitize_model_basenames(_local_llm_models())
+        auth_base = {
+            "op": "PAIR_AUTH",
+            "protocol": PAIR_PROTOCOL_V2,
+            "version": PAIR_PROTOCOL_VERSION,
+            "session_id": session_id,
+            "joiner_id": my_name,
+            "pA": pa_bytes.hex(),
+            "confirm_joiner": confirm_joiner.hex(),
+            "node_name": _bound_pair_str(my_name, 80, "AeroMesh-Node"),
+            "gpu": _bound_pair_str(get_gpu_summary(), 120, "GPU / CPU"),
+            "wifi_ip": my_wifi,
+            "tailscale_ip": my_ts,
+            "worker_endpoint": _preferred_worker_endpoint(my_wifi, my_ts),
+        }
+        fit_n = _fit_models_to_budget(
+            my_models,
+            lambda n: len(_pair_finish_line_bytes({**auth_base, "models": my_models[:n]})),
         )
+        auth_base["models"] = my_models[: max(0, fit_n)]
+        await _pair_write_json_line(writer, auth_base)
 
         resp = await _pair_read_json_line(reader)
         if not resp.get("ok"):
@@ -4669,18 +4873,19 @@ async def _join_pairing_host(invite_code: str = "", host_raw: str = "", pin_raw:
         plaintext = joiner_session.verify_and_decrypt(confirm_host, nonce, ciphertext)
 
         payload = json.loads(plaintext.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Decrypted pairing payload was malformed.")
         new_secret = str(payload.get("worker_secret", "")).strip()
         if len(new_secret) < 16:
             raise ValueError("Host did not provide a valid cluster secret.")
 
-        host_name = str(init_msg.get("node_name") or host)[:80]
-        host_gpu = str(init_msg.get("gpu") or "GPU / CPU")[:120]
-        host_wifi = str(init_msg.get("wifi_ip") or host)
-        host_ts = str(init_msg.get("tailscale_ip") or "Not Connected")
-        host_ep = str(init_msg.get("worker_endpoint") or "").strip()
-        if not host_ep or host_ep.startswith("127.0.0.1"):
-            host_ep = f"{host}:50052"
-        host_models = [str(m) for m in (init_msg.get("models") or []) if isinstance(m, str)][:100]
+        auth_meta = _extract_authenticated_host_metadata(payload, host)
+        host_name = auth_meta["node_name"]
+        host_gpu = auth_meta["gpu"]
+        host_wifi = auth_meta["wifi_ip"]
+        host_ts = auth_meta["tailscale_ip"]
+        host_ep = auth_meta["worker_endpoint"]
+        host_models = auth_meta["models"]
         fp = _secret_fingerprint(new_secret)
         ts_now = int(time.time())
         peer_record = {
@@ -4760,6 +4965,43 @@ async def cluster_pair_join(request: Request):
         raise HTTPException(status_code=502, detail=str(exc))
 
 
+async def _probe_pair_candidate(ip: str, net_type: str, port: int = DEFAULT_PAIR_PORT) -> Optional[dict]:
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=0.45)
+        try:
+            info = await _pair_read_json_line(reader)
+            if info.get("ok") and str(info.get("protocol", "")) == PAIR_PROTOCOL_V2 and int(info.get("version") or 0) == PAIR_PROTOCOL_VERSION:
+                probe_port = port
+                expires_in = int(info.get("expires_in") or 0)
+                transport_scope = str(info.get("transport_scope") or ("tailscale" if net_type == "Tailscale" else "lan"))
+                try:
+                    await _pair_write_json_line(writer, {"op": "probe"})
+                    probe_info = await _pair_read_json_line(reader)
+                    if probe_info.get("ok") and str(probe_info.get("protocol", "")) == PAIR_PROTOCOL_V2 and int(probe_info.get("version") or 0) == PAIR_PROTOCOL_VERSION:
+                        probe_port = int(probe_info.get("pair_port") or probe_port)
+                        expires_in = int(probe_info.get("expires_in") or expires_in)
+                        transport_scope = str(probe_info.get("transport_scope") or transport_scope)
+                except Exception:
+                    pass
+                return {
+                    "host": ip,
+                    "port": probe_port,
+                    "network": net_type,
+                    "node_name": f"AeroMesh Host ({ip})",
+                    "gpu": "GPU / CPU",
+                    "expires_in": expires_in,
+                    "cluster_fingerprint": "",
+                    "protocol_version": PAIR_PROTOCOL_VERSION,
+                    "transport_scope": transport_scope,
+                }
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    except Exception:
+        return None
+    return None
+
+
 @app.get("/api/cluster/pair/discover", dependencies=[Depends(verify_gateway_access)])
 async def cluster_pair_discover():
     candidates = {}
@@ -4787,31 +5029,7 @@ async def cluster_pair_discover():
     except Exception:
         pass
 
-    async def _probe(ip: str, net_type: str):
-        try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, DEFAULT_PAIR_PORT), timeout=0.45)
-            try:
-                info = await _pair_read_json_line(reader)
-                if info.get("ok") and str(info.get("protocol", "")) == PAIR_PROTOCOL_V2 and int(info.get("version") or 0) == PAIR_PROTOCOL_VERSION:
-                    return {
-                        "host": ip,
-                        "port": DEFAULT_PAIR_PORT,
-                        "network": net_type,
-                        "node_name": info.get("node_name") or "AeroMesh-Host",
-                        "gpu": info.get("gpu") or "GPU / CPU",
-                        "expires_in": info.get("expires_in") or 0,
-                        "cluster_fingerprint": info.get("cluster_fingerprint") or "",
-                        "protocol_version": PAIR_PROTOCOL_VERSION,
-                        "transport_scope": info.get("transport_scope") or ("tailscale" if net_type == "Tailscale" else "lan"),
-                    }
-            finally:
-                writer.close()
-                await writer.wait_closed()
-        except Exception:
-            return None
-        return None
-
-    results = await asyncio.gather(*(_probe(ip, net) for ip, net in candidates.items()))
+    results = await asyncio.gather(*(_probe_pair_candidate(ip, net) for ip, net in candidates.items()))
     hosts = [r for r in results if r is not None]
     return JSONResponse(status_code=200, content={"pairing_hosts": hosts})
 
