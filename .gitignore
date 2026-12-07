@@ -83,3 +83,6 @@ apply_fixes.py
 # Extracted reference bundles
 kimi-extracted/
 superpowers/
+
+# Desktop app browser/WebView profile
+app_profile/

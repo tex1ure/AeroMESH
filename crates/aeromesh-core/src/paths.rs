@@ -13,6 +13,31 @@ use anyhow::{bail, Result};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 
+/// Resolves the installation root from an executable path.
+///
+/// Inside a Cargo source checkout (`target/debug` or `target/release`), prefer
+/// the workspace root containing `Cargo.toml` even if DLLs or stale `static/`
+/// copies exist next to the executable. Installed bundles have no `Cargo.toml`
+/// ancestor, so they resolve to the bundle directory.
+fn install_dir_from_exe(exe: &Path) -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        if fallback.is_none()
+            && (dir.join("static").join("index.html").is_file()
+                || dir.join("bin").join("llama.dll").is_file()
+                || dir.join("llama.dll").is_file())
+        {
+            fallback = Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    fallback.or_else(|| exe.parent().map(|p| p.to_path_buf()))
+}
+
 /// Returns the read-only installation root (containing `static/`, `bin/`, etc.).
 pub fn install_dir() -> PathBuf {
     if let Ok(explicit) = env::var("AEROMESH_INSTALL_DIR") {
@@ -23,19 +48,8 @@ pub fn install_dir() -> PathBuf {
     }
 
     if let Ok(exe) = env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            if dir.join("static").join("index.html").is_file()
-                || dir.join("Cargo.toml").is_file()
-                || dir.join("bin").join("llama.dll").is_file()
-                || dir.join("llama.dll").is_file()
-            {
-                return dir.to_path_buf();
-            }
-            cur = dir.parent();
-        }
-        if let Some(parent) = exe.parent() {
-            return parent.to_path_buf();
+        if let Some(dir) = install_dir_from_exe(&exe) {
+            return dir;
         }
     }
 
@@ -446,5 +460,38 @@ mod tests {
         assert!(sanitize_model_filename("/etc/passwd").is_err());
         assert!(sanitize_model_filename("--malicious-flag").is_err());
         assert!(sanitize_model_filename("").is_err());
+    }
+
+    #[test]
+    fn install_dir_prefers_checkout_over_release_copy() {
+        let base = std::env::temp_dir().join(format!("aeromesh_paths_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let checkout = base.join("AeroMESH");
+        let release = checkout.join("target").join("release");
+        std::fs::create_dir_all(release.join("static")).unwrap();
+        std::fs::write(checkout.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(
+            release.join("static").join("index.html"),
+            "<html>stale</html>",
+        )
+        .unwrap();
+        std::fs::write(release.join("llama.dll"), b"").unwrap();
+
+        let resolved = install_dir_from_exe(&release.join("AeroMesh-Desktop.exe")).unwrap();
+        assert_eq!(resolved, checkout);
+
+        // Installed layout (no Cargo.toml above it) still resolves to the bundle dir.
+        let installed = base.join("ProgramFiles").join("AeroMesh");
+        std::fs::create_dir_all(installed.join("static")).unwrap();
+        std::fs::write(
+            installed.join("static").join("index.html"),
+            "<html>app</html>",
+        )
+        .unwrap();
+        let resolved_installed =
+            install_dir_from_exe(&installed.join("AeroMesh-Desktop.exe")).unwrap();
+        assert_eq!(resolved_installed, installed);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

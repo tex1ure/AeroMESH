@@ -819,7 +819,9 @@ async fn backend_http_json(
         TcpStream::connect("127.0.0.1:8080"),
     )
     .await
-    .map_err(|_| BackendRequestError::Unreachable("Timed out connecting to the coordinator.".into()))?
+    .map_err(|_| {
+        BackendRequestError::Unreachable("Timed out connecting to the coordinator.".into())
+    })?
     .map_err(|e| BackendRequestError::Unreachable(e.to_string()))?;
 
     let payload = body.unwrap_or(&[]);
@@ -835,17 +837,24 @@ async fn backend_http_json(
         .await
         .map_err(|e| BackendRequestError::Response(e.to_string()))?;
     if !payload.is_empty() {
-        stream.write_all(payload).await.map_err(|e| BackendRequestError::Response(e.to_string()))?;
+        stream
+            .write_all(payload)
+            .await
+            .map_err(|e| BackendRequestError::Response(e.to_string()))?;
     }
 
     let mut raw = Vec::new();
     tokio::time::timeout(read_timeout, stream.read_to_end(&mut raw))
         .await
-        .map_err(|_| BackendRequestError::Response("Timed out waiting for the coordinator response.".into()))?
+        .map_err(|_| {
+            BackendRequestError::Response("Timed out waiting for the coordinator response.".into())
+        })?
         .map_err(|e| BackendRequestError::Response(e.to_string()))?;
 
     let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(BackendRequestError::Response("Malformed HTTP response from coordinator".into()));
+        return Err(BackendRequestError::Response(
+            "Malformed HTTP response from coordinator".into(),
+        ));
     };
     let head_str = String::from_utf8_lossy(&raw[..sep]);
     let status = head_str
@@ -1038,7 +1047,11 @@ async fn post_model_switch(State(st): State<Arc<DesktopState>>, body: Bytes) -> 
                 BackendRequestError::Unreachable(message) => ("backend_unreachable", message),
                 BackendRequestError::Response(message) => ("backend_response_error", message),
             };
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": code, "message": message }))).into_response()
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": code, "message": message })),
+            )
+                .into_response()
         }
     }
 }
@@ -2075,6 +2088,17 @@ fn build_desktop_router(state: Arc<DesktopState>) -> Router {
         .layer(middleware::from_fn_with_state(state, host_guard_middleware))
 }
 
+async fn wait_for_desktop_shutdown(shutdown_rx: oneshot::Receiver<()>) {
+    tokio::select! {
+        res = shutdown_rx => {
+            if res.is_err() {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let install_dir = aeromesh_core::install_dir();
@@ -2154,16 +2178,19 @@ async fn main() -> anyhow::Result<()> {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
         if let Some(mut window_child) = spawn_desktop_window(&data_dir, &target_url) {
+            let spawned_at = Instant::now();
             // Monitor desktop window exit so closing the window cleanly shuts down the
             // HTTP server and terminates aeromesh.exe (freeing GPU VRAM instead of orphaning it).
+            // Ignore near-instant exits (< 3s), which occur when Edge/Chrome hands the --app
+            // window off to an existing browser process and exits the launcher stub.
             std::thread::spawn(move || {
                 let _ = window_child.wait();
-                let _ = shutdown_tx.send(());
+                if spawned_at.elapsed() >= Duration::from_secs(3) {
+                    let _ = shutdown_tx.send(());
+                }
             });
             let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
+                .with_graceful_shutdown(wait_for_desktop_shutdown(shutdown_rx))
                 .await;
         } else {
             // Fallback to OS default browser: keep server alive until Ctrl-C / termination signal.
@@ -2415,5 +2442,30 @@ mod tests {
         assert!(rot_json["managed_workers"].is_array());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_desktop_shutdown_ignores_dropped_stub_sender() {
+        let (tx_drop, rx_drop) = oneshot::channel::<()>();
+        drop(tx_drop);
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_desktop_shutdown(rx_drop),
+        )
+        .await
+        .is_err();
+        assert!(
+            timed_out,
+            "dropping shutdown sender on immediate browser exit must not abort server"
+        );
+
+        let (tx_send, rx_send) = oneshot::channel::<()>();
+        let _ = tx_send.send(());
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_desktop_shutdown(rx_send),
+        )
+        .await
+        .expect("explicit shutdown signal must resolve immediately");
     }
 }
