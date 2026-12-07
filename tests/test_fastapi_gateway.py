@@ -2287,7 +2287,7 @@ class FakeSupervisor:
 
 def _install_rotation_harness(monkeypatch, tmp_path, supervisor, accepted_keys=(OLD_ROTATION_KEY,)):
     models_dir = tmp_path / "models"
-    models_dir.mkdir(exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
     (models_dir / "TestModel-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 16)
     monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
     monkeypatch.setattr(gateway_app, "get_primary_models_dir", lambda: str(models_dir))
@@ -2557,3 +2557,291 @@ def test_api_key_rotation_listener_marker_binds_to_current_child_only(
 
     assert manager.stop() is True
     assert manager.listener_addr is None
+
+
+def _run_gateway_download_with_mock_transport(
+    monkeypatch,
+    tmp_path,
+    initial_url: str,
+    handler,
+    *,
+    filename: str = "TestModel-Q4_K_M.gguf",
+    hf_token: str = "hf_dummy_secret_token",
+    cancel_on_request: int | None = None,
+):
+    import httpx
+    import uuid
+
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(gateway_app, "get_primary_models_dir", lambda: str(models_dir))
+
+    download_id = f"dl_{uuid.uuid4().hex[:10]}"
+    with gateway_app._DOWNLOAD_LOCK:
+        gateway_app._DOWNLOAD_TASKS[download_id] = {
+            "id": download_id,
+            "filename": filename,
+            "repo": "owner/repo",
+            "status": "starting",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "percent": 0.0,
+            "speed_mbps": 0.0,
+            "eta_seconds": 0,
+            "error": None,
+        }
+        gateway_app._DOWNLOAD_CANCEL[download_id] = False
+
+    captured = []
+    client_kwargs = []
+    real_async_client = gateway_app.httpx.AsyncClient
+
+    def wrapped_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            {
+                "url": str(request.url),
+                "auth": request.headers.get("authorization"),
+            }
+        )
+        if cancel_on_request is not None and len(captured) >= cancel_on_request:
+            gateway_app._DOWNLOAD_CANCEL[download_id] = True
+        return handler(request, len(captured))
+
+    def fake_async_client(*args, **kwargs):
+        client_kwargs.append(dict(kwargs))
+        kwargs["transport"] = httpx.MockTransport(wrapped_handler)
+        return real_async_client(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(gateway_app.httpx, "AsyncClient", fake_async_client)
+            asyncio.run(
+                gateway_app._run_model_download_task(
+                    download_id,
+                    initial_url,
+                    filename,
+                    "owner/repo",
+                    hf_token,
+                )
+            )
+        with gateway_app._DOWNLOAD_LOCK:
+            task = dict(gateway_app._DOWNLOAD_TASKS[download_id])
+        cancel_leftover = download_id in gateway_app._DOWNLOAD_CANCEL
+    finally:
+        with gateway_app._DOWNLOAD_LOCK:
+            gateway_app._DOWNLOAD_TASKS.pop(download_id, None)
+            gateway_app._DOWNLOAD_CANCEL.pop(download_id, None)
+
+    return task, captured, client_kwargs, cancel_leftover, models_dir
+
+
+def test_model_download_redirects_block_before_send(monkeypatch, tmp_path):
+    import httpx
+
+    # 1. Disallowed initial URL performs zero requests and creates zero files.
+    for bad_url in (
+        "http://huggingface.co/owner/repo/resolve/main/model.gguf",
+        "https://evil-huggingface.co/model.gguf",
+        "https://user:pass@huggingface.co/owner/repo/resolve/main/model.gguf",
+    ):
+        task, captured, _, cancel_leftover, models_dir = _run_gateway_download_with_mock_transport(
+            monkeypatch,
+            tmp_path / "init_bad",
+            bad_url,
+            lambda req, idx: httpx.Response(200, content=b"GGUF" + b"\x00" * 16),
+        )
+        assert captured == []
+        assert task["status"] == "error"
+        assert not cancel_leftover
+        assert list(models_dir.iterdir()) == []
+
+    # 2. Disallowed redirect, non-HTTPS redirect, missing Location, or multi-Location
+    # stops after the last allowed request without touching the redirect target.
+    bad_redirect_responses = [
+        httpx.Response(302, headers={"Location": "https://evil.example/payload.gguf?sig=secret_sig_val"}),
+        httpx.Response(302, headers={"Location": "https://not-hf.co/payload.gguf"}),
+        httpx.Response(307, headers={"Location": "http://huggingface.co/insecure.gguf"}),
+        httpx.Response(302, headers={"Location": "https://user@huggingface.co/model.gguf"}),
+        httpx.Response(302),
+        httpx.Response(
+            302,
+            headers=[
+                ("Location", "https://huggingface.co/one.gguf"),
+                ("Location", "https://huggingface.co/two.gguf"),
+            ],
+        ),
+        httpx.Response(303, headers={"Location": "   "}),
+        httpx.Response(302, headers={"Location": "https://[invalid"}),
+        httpx.Response(302, headers={"Location": "//evil.example/payload.gguf"}),
+        httpx.Response(302, headers={"Location": "ftp://huggingface.co/file.gguf"}),
+    ]
+    for idx_case, redir_resp in enumerate(bad_redirect_responses):
+        def handler(request, call_idx, resp=redir_resp):
+            if call_idx == 1:
+                return resp
+            return httpx.Response(200, content=b"GGUF" + b"\x00" * 16)
+
+        task, captured, client_kwargs, cancel_leftover, models_dir = (
+            _run_gateway_download_with_mock_transport(
+                monkeypatch,
+                tmp_path / f"redir_bad_{idx_case}",
+                "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+                handler,
+                hf_token="hf_secret_abc",
+            )
+        )
+        assert len(captured) == 1, f"case {idx_case} sent extra request: {captured}"
+        assert captured[0]["url"] == "https://huggingface.co/owner/repo/resolve/main/model.gguf"
+        assert task["status"] == "error"
+        assert not cancel_leftover
+        assert list(models_dir.iterdir()) == []
+        assert "hf_secret_abc" not in (task.get("error") or "")
+        assert "secret_sig_val" not in (task.get("error") or "")
+        assert client_kwargs and client_kwargs[0].get("follow_redirects") is False
+
+
+def test_model_download_redirects_allow_provider_chain(monkeypatch, tmp_path):
+    import httpx
+
+    def handler(request, call_idx):
+        if call_idx == 1:
+            return httpx.Response(302, headers={"Location": "/owner/repo/resolve/main/mirror.gguf"})
+        if call_idx == 2:
+            return httpx.Response(
+                307,
+                headers={
+                    "Location": "https://cas-bridge.xethub.hf.co/obj/blob?X-Amz-Signature=signed_blob_tok"
+                },
+            )
+        if call_idx == 3:
+            # Returning to initial origin must keep Authorization dropped.
+            return httpx.Response(
+                308,
+                headers={"Location": "https://huggingface.co/cdn-final/model.gguf?sig=final_sig"},
+            )
+        return httpx.Response(
+            200,
+            headers={"content-length": "20"},
+            content=b"GGUF" + b"\x00" * 16,
+        )
+
+    task, captured, _, cancel_leftover, models_dir = _run_gateway_download_with_mock_transport(
+        monkeypatch,
+        tmp_path,
+        "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+        handler,
+        hf_token="hf_dummy_bearer",
+    )
+
+    assert task["status"] == "completed"
+    assert not cancel_leftover
+    assert [c["url"] for c in captured] == [
+        "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+        "https://huggingface.co/owner/repo/resolve/main/mirror.gguf",
+        "https://cas-bridge.xethub.hf.co/obj/blob?X-Amz-Signature=signed_blob_tok",
+        "https://huggingface.co/cdn-final/model.gguf?sig=final_sig",
+    ]
+    assert captured[0]["auth"] == "Bearer hf_dummy_bearer"
+    assert captured[1]["auth"] == "Bearer hf_dummy_bearer"
+    assert captured[2]["auth"] is None
+    assert captured[3]["auth"] is None
+    assert (models_dir / "TestModel-Q4_K_M.gguf").is_file()
+
+
+def test_model_download_redirects_cap_and_cancel(monkeypatch, tmp_path):
+    import httpx
+
+    # 1. Repeating chain stops after 10 followed redirects (11 requests total).
+    task_cap, captured_cap, _, cancel_leftover, models_dir = (
+        _run_gateway_download_with_mock_transport(
+            monkeypatch,
+            tmp_path / "cap",
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+            lambda req, idx: httpx.Response(
+                302,
+                headers={"Location": f"https://huggingface.co/owner/repo/resolve/main/hop-{idx}.gguf"},
+            ),
+        )
+    )
+    assert len(captured_cap) == 11
+    assert task_cap["status"] == "error"
+    assert not cancel_leftover
+    assert list((tmp_path / "cap" / "models").iterdir()) == []
+
+    # 2. Cancellation triggered on first response stops before sending hop 2.
+    task_cancel, captured_cancel, _, cancel_leftover2, _ = (
+        _run_gateway_download_with_mock_transport(
+            monkeypatch,
+            tmp_path / "cancel",
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+            lambda req, idx: httpx.Response(
+                302,
+                headers={"Location": "https://cdn-lfs.huggingface.co/next.gguf"},
+            ),
+            cancel_on_request=1,
+        )
+    )
+    assert len(captured_cancel) == 1
+    assert task_cancel["status"] == "cancelled"
+    assert not cancel_leftover2
+    assert list((tmp_path / "cancel" / "models").iterdir()) == []
+
+
+def test_model_download_redirects_stream_final_response(monkeypatch, tmp_path):
+    import httpx
+
+    payload = b"GGUF" + b"\x01\x02\x03\x04" * 8
+
+    def ok_handler(request, idx):
+        if idx == 1:
+            return httpx.Response(
+                302,
+                headers={"Location": "https://cdn-lfs.huggingface.co/file.gguf?X-Amz-Signature=top_secret_sig"},
+            )
+        return httpx.Response(
+            200,
+            headers={"content-length": str(len(payload))},
+            content=payload,
+        )
+
+    task_ok, captured_ok, _, cancel_leftover_ok, models_dir_ok = (
+        _run_gateway_download_with_mock_transport(
+            monkeypatch,
+            tmp_path / "ok",
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+            ok_handler,
+            hf_token="hf_stream_secret",
+        )
+    )
+    assert task_ok["status"] == "completed"
+    assert not cancel_leftover_ok
+    dest = models_dir_ok / "TestModel-Q4_K_M.gguf"
+    assert dest.read_bytes() == payload
+    assert not (models_dir_ok / "TestModel-Q4_K_M.gguf.part").exists()
+    assert len(captured_ok) == 2
+
+    # Error responses (e.g. non-200 or network error with signed query) must not create
+    # output files or leak tokens/signed query strings into the error status.
+    def err_handler(request, idx):
+        if idx == 1:
+            return httpx.Response(
+                302,
+                headers={"Location": "https://cdn-lfs.huggingface.co/file.gguf?X-Amz-Signature=leak_check_sig"},
+            )
+        raise httpx.ConnectError("connection reset", request=request)
+
+    task_err, captured_err, _, cancel_leftover_err, models_dir_err = (
+        _run_gateway_download_with_mock_transport(
+            monkeypatch,
+            tmp_path / "err",
+            "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+            err_handler,
+            hf_token="hf_never_leak_me",
+        )
+    )
+    assert task_err["status"] == "error"
+    assert not cancel_leftover_err
+    assert list(models_dir_err.iterdir()) == []
+    err_text = task_err.get("error") or ""
+    assert "hf_never_leak_me" not in err_text
+    assert "leak_check_sig" not in err_text

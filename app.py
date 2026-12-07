@@ -2853,6 +2853,8 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "cdn-lfs-eu-1.huggingface.co",
     "cas-bridge.xethub.hf.co",
 })
+ALLOWED_DOWNLOAD_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+MAX_DOWNLOAD_REDIRECTS = 10
 
 CURATED_MODEL_CATALOG = [
     {
@@ -2969,17 +2971,46 @@ def _verify_gguf_magic_file(path: str) -> bool:
         return False
 
 
-def _validate_hf_download_url(raw_url: str) -> str:
-    url = str(raw_url or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme != "https":
+def _validate_hf_download_url(raw_url) -> httpx.URL:
+    if isinstance(raw_url, httpx.URL):
+        parsed = raw_url
+    else:
+        text = str(raw_url or "").strip()
+        if not text:
+            raise ValueError("Download URL is required.")
+        try:
+            parsed = httpx.URL(text)
+        except httpx.InvalidURL as exc:
+            raise ValueError("Invalid download URL.") from exc
+    if parsed.scheme.lower() != "https":
         raise ValueError("Only HTTPS download URLs are permitted.")
-    host = (parsed.hostname or "").lower()
-    if host not in ALLOWED_DOWNLOAD_HOSTS and not host.endswith(".hf.co") and not host.endswith(".huggingface.co"):
+    if parsed.userinfo or parsed.username or parsed.password or b"@" in parsed.netloc:
+        raise ValueError("Download URL must not include userinfo.")
+    host = (parsed.host or "").lower()
+    if not host or (
+        host not in ALLOWED_DOWNLOAD_HOSTS
+        and not host.endswith(".hf.co")
+        and not host.endswith(".huggingface.co")
+    ):
         raise ValueError(f"Download host '{host}' is not on the Hugging Face allowlist.")
     if not parsed.path or ".." in parsed.path:
         raise ValueError("Invalid download URL path.")
-    return url
+    return parsed
+
+
+def _hf_url_origin(url: httpx.URL) -> tuple[str, str, int]:
+    scheme = url.scheme.lower()
+    host = (url.host or "").lower()
+    port = url.port if url.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _sanitize_download_error(exc: BaseException, hf_token: str = "") -> str:
+    msg = re.sub(r"(https?://[^\s?#'\")\]]+)\?[^\s'\")\]]*", r"\1?[redacted]", str(exc))
+    token = str(hf_token or "").strip()
+    if token:
+        msg = msg.replace(token, "[redacted]")
+    return msg[:240]
 
 
 def _validate_hf_repo_id(repo_id: str) -> str:
@@ -3104,27 +3135,89 @@ def _browse_windows_dialog(mode: str) -> Optional[str]:
     return selected or None
 
 
-async def _run_model_download_task(download_id: str, url: str, filename: str, repo: str, hf_token: str = ""):
+@asynccontextmanager
+async def _open_validated_hf_download(
+    client: httpx.AsyncClient,
+    initial_url,
+    hf_token: str = "",
+    cancel_check=None,
+):
+    """Open a streamed GET across validated HTTPS Hugging Face hops only."""
+    current_url = _validate_hf_download_url(initial_url)
+    token = str(hf_token or "").strip()
+    send_auth = bool(token)
+    redirects = 0
+
+    while True:
+        if cancel_check is not None and cancel_check():
+            raise asyncio.CancelledError("Cancelled by user")
+        headers = {"User-Agent": "AeroMESH-Studio/0.3"}
+        if send_auth and token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        stream_cm = client.stream("GET", current_url, headers=headers)
+        resp = await stream_cm.__aenter__()
+        if resp.status_code in ALLOWED_DOWNLOAD_REDIRECT_STATUSES:
+            try:
+                locations = resp.headers.get_list("location", split_commas=False)
+            finally:
+                await stream_cm.__aexit__(None, None, None)
+
+            if redirects >= MAX_DOWNLOAD_REDIRECTS:
+                raise ValueError(
+                    f"Exceeded maximum of {MAX_DOWNLOAD_REDIRECTS} redirects during model download."
+                )
+            if len(locations) == 0:
+                raise ValueError("Redirect response missing Location header.")
+            if len(locations) > 1:
+                raise ValueError("Redirect response contained multiple Location headers.")
+            loc_raw = locations[0].strip()
+            if not loc_raw:
+                raise ValueError("Redirect response contained an empty Location header.")
+            try:
+                joined = current_url.join(loc_raw)
+            except httpx.InvalidURL as exc:
+                raise ValueError("Redirect Location is not a valid URL.") from exc
+            next_url = _validate_hf_download_url(joined)
+            if _hf_url_origin(current_url) != _hf_url_origin(next_url):
+                send_auth = False
+            current_url = next_url
+            redirects += 1
+            continue
+
+        exc_info = (None, None, None)
+        try:
+            _validate_hf_download_url(resp.url)
+            yield resp
+        except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            await stream_cm.__aexit__(*exc_info)
+        return
+
+
+async def _run_model_download_task(download_id: str, url, filename: str, repo: str, hf_token: str = ""):
     primary_dir = get_primary_models_dir()
     dest_path = os.path.join(primary_dir, filename)
     part_path = dest_path + ".part"
-    headers = {"User-Agent": "AeroMESH-Studio/0.3"}
-    if hf_token:
-        headers["Authorization"] = f"Bearer {hf_token}"
 
     t_start = time.perf_counter()
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)) as client:
-            async with client.stream("GET", url, headers=headers) as resp:
-                # Re-validate final redirected host against allowlist
-                final_host = (resp.url.host or "").lower()
-                if resp.url.scheme != "https" or (
-                    final_host not in ALLOWED_DOWNLOAD_HOSTS
-                    and not final_host.endswith(".hf.co")
-                    and not final_host.endswith(".huggingface.co")
-                ):
-                    raise ValueError(f"Blocked redirect to non-allowlisted host '{final_host}'.")
+        validated_url = _validate_hf_download_url(url)
+        if _DOWNLOAD_CANCEL.get(download_id):
+            raise asyncio.CancelledError("Cancelled by user")
 
+        async with httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0),
+        ) as client:
+            async with _open_validated_hf_download(
+                client,
+                validated_url,
+                hf_token=hf_token,
+                cancel_check=lambda: bool(_DOWNLOAD_CANCEL.get(download_id)),
+            ) as resp:
                 if resp.status_code != 200:
                     raise RuntimeError(f"Hugging Face returned HTTP {resp.status_code}")
 
@@ -3189,7 +3282,7 @@ async def _run_model_download_task(download_id: str, url: str, filename: str, re
             pass
         with _DOWNLOAD_LOCK:
             _DOWNLOAD_TASKS[download_id]["status"] = "error"
-            _DOWNLOAD_TASKS[download_id]["error"] = str(exc)[:240]
+            _DOWNLOAD_TASKS[download_id]["error"] = _sanitize_download_error(exc, hf_token)
     finally:
         _DOWNLOAD_CANCEL.pop(download_id, None)
 
@@ -3450,11 +3543,9 @@ async def start_model_download(request: Request):
             repo_id = _validate_hf_repo_id(repo)
             _sanitize_model_name(os.path.basename(raw_filename))
             raw_url = f"https://huggingface.co/{repo_id}/resolve/main/{quote(raw_filename, safe='/')}"
-        else:
-            if not raw_filename and raw_url:
-                raw_filename = os.path.basename(urlparse(raw_url).path)
-
         url = _validate_hf_download_url(raw_url)
+        if not raw_filename:
+            raw_filename = os.path.basename(url.path)
         filename = _sanitize_model_name(os.path.basename(raw_filename))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -3466,7 +3557,7 @@ async def start_model_download(request: Request):
     task_info = {
         "id": download_id,
         "filename": filename,
-        "repo": repo or urlparse(url).path.strip("/"),
+        "repo": repo or url.path.strip("/"),
         "status": "starting",
         "downloaded_bytes": 0,
         "total_bytes": 0,
