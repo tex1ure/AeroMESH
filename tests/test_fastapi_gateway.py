@@ -1220,6 +1220,320 @@ def test_node_start_paired_peer_provenance_and_overlay_policy(client, monkeypatc
         nm.stop()
 
 
+def test_pairing_release_invite_identity_same_pin_exact_deadline_and_wake(monkeypatch):
+    """Per-invite cleanup only touches its own invite (even with identical PIN), treats exact deadline as expired, and wakes pending writers."""
+    import asyncio
+
+    now_val = [1000.0]
+    mgr = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: None)
+
+    inv1 = gateway_app._PairInviteSession(
+        pin="482915",
+        port=50053,
+        bind_host="127.0.0.1",
+        transport_scope="loopback",
+        deadline=1180.0,
+        captured_secret="s" * 64,
+        captured_key_epoch=1,
+    )
+    inv2 = gateway_app._PairInviteSession(
+        pin="482915",
+        port=50054,
+        bind_host="127.0.0.1",
+        transport_scope="loopback",
+        deadline=1200.0,
+        captured_secret="s" * 64,
+        captured_key_epoch=1,
+    )
+
+    class _FakeWriter:
+        def __init__(self):
+            self.closed = False
+            self.writes = []
+
+        def is_closing(self):
+            return self.closed
+
+        def write(self, data):
+            self.writes.append(data)
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    async def _run():
+        ev1 = asyncio.Event()
+        inv1.closed_event = ev1
+        w1 = _FakeWriter()
+        inv1.pending_writers.add(w1)
+
+        mgr._session = inv2
+        # Delayed cleanup for stale inv1 with SAME PIN must not clear or mutate inv2
+        mgr._invalidate_invite(inv1)
+        assert mgr._session is inv2
+        assert inv2.active is True
+        assert inv2.failed_attempts == 0
+        assert ev1.is_set() is True
+        assert w1.closed is True
+
+        # Exact deadline equality counts as expired
+        now_val[0] = 1200.0
+        assert mgr.is_active() is False
+        st = mgr.status_payload()
+        assert st["session"] is None
+
+    asyncio.run(_run())
+
+
+def test_pairing_release_gates_races_competing_finishes_and_failures(monkeypatch):
+    """Lifecycle gate enforces zero-write/no-upsert under Stop, exact expiry, replacement, lockout, rotation, competition, and write vs persist failures."""
+    import asyncio
+    import json as _json
+
+    now_val = [100.0]
+    peers_store = []
+
+    class _RecordingWriter:
+        def __init__(self, *, closing=False, fail_write=False):
+            self.closing = closing
+            self.fail_write = fail_write
+            self.closed = False
+            self.writes = []
+
+        def is_closing(self):
+            return self.closing or self.closed
+
+        def write(self, data):
+            if self.fail_write:
+                raise OSError("broken pipe")
+            self.writes.append(data)
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    def _new_invite(pin="111222", deadline=280.0, epoch=1):
+        return gateway_app._PairInviteSession(
+            pin=pin,
+            port=50053,
+            bind_host="127.0.0.1",
+            transport_scope="loopback",
+            deadline=deadline,
+            captured_secret="a" * 64,
+            captured_key_epoch=epoch,
+        )
+
+    dummy_finish = {"ok": True, "op": "PAIR_FINISH", "protocol": "aeromesh-pair-v2", "version": 2, "session_id": "s1"}
+    dummy_peer = {"id": "p1", "node_name": "n1", "worker_endpoint": "10.0.0.2:50052"}
+
+    async def _run():
+        # 1. Stop, exact expiry, replacement, lockout, rotation beating barrier -> 0 writes, 0 upserts
+        for reason in ("stop", "expiry", "replace", "lockout", "rotate"):
+            now_val[0] = 100.0
+            peers_store.clear()
+            monkeypatch.setattr(gateway_app, "_CLUSTER_KEY_EPOCH", 1)
+            mgr = gateway_app.ClusterPairingManager(
+                clock=lambda: now_val[0],
+                peer_upsert=lambda p: peers_store.append(p),
+            )
+            inv = _new_invite(deadline=280.0, epoch=1)
+            mgr._session = inv
+            w = _RecordingWriter()
+            gate = asyncio.Event()
+
+            async def _held_commit():
+                await gate.wait()
+                return await mgr._commit_and_drain(inv, w, dummy_finish, dict(dummy_peer))
+
+            task = asyncio.create_task(_held_commit())
+            await asyncio.sleep(0)
+
+            if reason == "stop":
+                await mgr.stop()
+            elif reason == "expiry":
+                now_val[0] = 280.0
+            elif reason == "replace":
+                mgr._session = _new_invite(pin="333444", deadline=300.0, epoch=1)
+            elif reason == "lockout":
+                for _ in range(gateway_app.PAIR_MAX_FAILED_ATTEMPTS):
+                    mgr._record_failed_attempt(inv)
+            elif reason == "rotate":
+                monkeypatch.setattr(gateway_app, "_CLUSTER_KEY_EPOCH", 2)
+
+            gate.set()
+            outcome, _ = await task
+            assert outcome in ("unavailable", "pin_exhausted"), f"{reason} produced {outcome}"
+            assert w.writes == [], f"{reason} must emit zero writes"
+            assert peers_store == [], f"{reason} must not upsert peer"
+
+        # 2. Old proof failure after replacement does not charge new invite
+        now_val[0] = 100.0
+        mgr = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        old_inv = _new_invite(pin="555666", deadline=280.0, epoch=1)
+        new_inv = _new_invite(pin="555666", deadline=300.0, epoch=1)
+        mgr._session = new_inv
+        counted, _, exhausted = mgr._record_failed_attempt(old_inv)
+        assert counted is False
+        assert exhausted is False
+        assert new_inv.failed_attempts == 0
+        assert mgr.pin_exhausted is False
+
+        # 3. Two competing finishes on same invite -> exactly 1 write, 1 upsert, 1 consumed
+        peers_store.clear()
+        monkeypatch.setattr(gateway_app, "_CLUSTER_KEY_EPOCH", 1)
+        mgr = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        inv = _new_invite()
+        mgr._session = inv
+        w_a, w_b = _RecordingWriter(), _RecordingWriter()
+        out_a, out_b = await asyncio.gather(
+            mgr._commit_and_drain(inv, w_a, dummy_finish, dict(dummy_peer)),
+            mgr._commit_and_drain(inv, w_b, dummy_finish, dict(dummy_peer)),
+        )
+        outcomes = sorted([out_a[0], out_b[0]])
+        assert outcomes == ["committed", "unavailable"]
+        assert len(w_a.writes) + len(w_b.writes) == 1
+        assert len(peers_store) == 1
+        assert inv.paired_count == 1
+        assert mgr.is_active() is False
+
+        # 4. Write failure retires invite with 0 upserts; peer-store error keeps invite consumed
+        peers_store.clear()
+        mgr_fail = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        inv_f = _new_invite()
+        mgr_fail._session = inv_f
+        w_bad = _RecordingWriter(fail_write=True)
+        out_bad, _ = await mgr_fail._commit_and_drain(inv_f, w_bad, dummy_finish, dict(dummy_peer))
+        assert out_bad == "write_failed"
+        assert inv_f.paired_count == 0
+        assert mgr_fail.is_active() is False
+        assert peers_store == []
+
+        def _failing_store(_p):
+            raise OSError("disk full")
+
+        mgr_pe = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=_failing_store)
+        inv_pe = _new_invite()
+        mgr_pe._session = inv_pe
+        w_ok = _RecordingWriter()
+        out_pe, err_pe = await mgr_pe._commit_and_drain(inv_pe, w_ok, dummy_finish, dict(dummy_peer))
+        assert out_pe == "committed_persist_error"
+        assert "disk full" in (err_pe or "")
+        assert len(w_ok.writes) == 1
+        assert inv_pe.paired_count == 1
+        assert mgr_pe.is_active() is False
+
+        # 5. Publication winning before stop retains enrollment and stop cleans up cleanly
+        peers_store.clear()
+        mgr_win = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        inv_w = _new_invite()
+        mgr_win._session = inv_w
+        w_win = _RecordingWriter()
+        out_w, _ = await mgr_win._commit_and_drain(inv_w, w_win, dummy_finish, dict(dummy_peer))
+        await mgr_win.stop()
+        assert out_w == "committed"
+        assert len(peers_store) == 1
+        assert _json.loads(w_win.writes[0].decode())["op"] == "PAIR_FINISH"
+
+    asyncio.run(_run())
+
+
+def test_pairing_release_outgoing_join_revokes_host_at_publish_without_blocking_stop(monkeypatch, tmp_path):
+    """Outgoing join does not hold control lock across network exchange and revokes active invite before adopting credentials."""
+    import asyncio
+    import json as _json
+    import socket
+    import pairing_pake as pp
+
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", "1" * 64)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "127.0.0.1")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        host_port = s.getsockname()[1]
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        monkeypatch.setattr(gateway_app, "pairing_manager", mgr)
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=host_port)
+        hosted_port = st["session"]["port"]
+
+        join_entered_net = asyncio.Event()
+        release_remote_host = asyncio.Event()
+
+        async def _slow_remote_host(rd, wr):
+            hs = pp.Spake2HostSession("Remote-Host", "sid-remote", "654321")
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_INIT",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": "sid-remote",
+                "host_id": "Remote-Host",
+                "pB": hs.public_message_bytes().hex(),
+                "node_name": "Remote-Host",
+                "worker_endpoint": "10.9.9.9:50052",
+            }) + "\n").encode())
+            await wr.drain()
+            msg = _json.loads((await rd.readline()).decode())
+            join_entered_net.set()
+            await release_remote_host.wait()
+            ch, n, ct = hs.finish_and_seal(
+                msg["joiner_id"],
+                bytes.fromhex(msg["pA"]),
+                bytes.fromhex(msg["confirm_joiner"]),
+                _json.dumps({"worker_secret": "9" * 64, "key_epoch": 5}).encode(),
+            )
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_FINISH",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": "sid-remote",
+                "confirm_host": ch.hex(),
+                "nonce": n.hex(),
+                "ciphertext": ct.hex(),
+            }) + "\n").encode())
+            await wr.drain()
+            wr.close()
+            await wr.wait_closed()
+
+        srv = await asyncio.start_server(_slow_remote_host, "127.0.0.1", 0)
+        rem_port = srv.sockets[0].getsockname()[1]
+        try:
+            join_task = asyncio.create_task(
+                gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{rem_port}", pin_raw="654321")
+            )
+            await asyncio.wait_for(join_entered_net.wait(), timeout=15.0)
+            # Local Stop MUST NOT block while join is paused on remote network exchange
+            await asyncio.wait_for(mgr.stop(), timeout=1.0)
+            assert mgr.is_active() is False
+
+            # Restart another hosted invite and let outgoing join finish -> adopting credentials must revoke hosted invite
+            await mgr.start(bind_host="127.0.0.1", preferred_port=hosted_port)
+            assert mgr.is_active() is True
+            release_remote_host.set()
+            res = await asyncio.wait_for(join_task, timeout=15.0)
+            assert res["status"] == "paired"
+            assert mgr.is_active() is False
+        finally:
+            await mgr.stop()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
 def test_node_start_paired_peer_provenance_and_overlay_policy(client, monkeypatch, tmp_path):
     """
     Gateway /api/node/start and _validate_peers_csv bind non-loopback hops to
@@ -1335,3 +1649,317 @@ def test_node_start_paired_peer_provenance_and_overlay_policy(client, monkeypatc
         assert captured["cmd"][captured["cmd"].index("--peers") + 1] == "worker-ts-01@100.64.55.12:50052"
     finally:
         nm.stop()
+
+
+def test_pairing_release_invite_identity_same_pin_exact_deadline_and_wake(monkeypatch):
+    """Per-invite cleanup only touches its own invite (even with identical PIN), treats exact deadline as expired, and wakes pending writers."""
+    import asyncio
+
+    now_val = [1000.0]
+    mgr = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: None)
+
+    inv1 = gateway_app._PairInviteSession(
+        pin="482915",
+        port=50053,
+        bind_host="127.0.0.1",
+        transport_scope="loopback",
+        deadline=1180.0,
+        captured_secret="s" * 64,
+        captured_key_epoch=1,
+    )
+    inv2 = gateway_app._PairInviteSession(
+        pin="482915",
+        port=50054,
+        bind_host="127.0.0.1",
+        transport_scope="loopback",
+        deadline=1200.0,
+        captured_secret="s" * 64,
+        captured_key_epoch=1,
+    )
+
+    class _FakeWriter:
+        def __init__(self):
+            self.closed = False
+            self.writes = []
+
+        def is_closing(self):
+            return self.closed
+
+        def write(self, data):
+            self.writes.append(data)
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    async def _run():
+        ev1 = asyncio.Event()
+        inv1.closed_event = ev1
+        w1 = _FakeWriter()
+        inv1.pending_writers.add(w1)
+
+        mgr._session = inv2
+        # Delayed cleanup for stale inv1 with SAME PIN must not clear or mutate inv2
+        mgr._invalidate_invite(inv1)
+        assert mgr._session is inv2
+        assert inv2.active is True
+        assert inv2.failed_attempts == 0
+        assert ev1.is_set() is True
+        assert w1.closed is True
+
+        # Exact deadline equality counts as expired
+        now_val[0] = 1200.0
+        assert mgr.is_active() is False
+        st = mgr.status_payload()
+        assert st["session"] is None
+
+    asyncio.run(_run())
+
+
+def test_pairing_release_gates_races_competing_finishes_and_failures(monkeypatch):
+    """Lifecycle gate enforces zero-write/no-upsert under Stop, exact expiry, replacement, lockout, rotation, competition, and write vs persist failures."""
+    import asyncio
+    import json as _json
+
+    now_val = [100.0]
+    peers_store = []
+
+    class _RecordingWriter:
+        def __init__(self, *, closing=False, fail_write=False):
+            self.closing = closing
+            self.fail_write = fail_write
+            self.closed = False
+            self.writes = []
+
+        def is_closing(self):
+            return self.closing or self.closed
+
+        def write(self, data):
+            if self.fail_write:
+                raise OSError("broken pipe")
+            self.writes.append(data)
+
+        async def drain(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+        async def wait_closed(self):
+            return None
+
+    def _new_invite(pin="111222", deadline=280.0, epoch=1):
+        return gateway_app._PairInviteSession(
+            pin=pin,
+            port=50053,
+            bind_host="127.0.0.1",
+            transport_scope="loopback",
+            deadline=deadline,
+            captured_secret="a" * 64,
+            captured_key_epoch=epoch,
+        )
+
+    dummy_finish = {"ok": True, "op": "PAIR_FINISH", "protocol": "aeromesh-pair-v2", "version": 2, "session_id": "s1"}
+    dummy_peer = {"id": "p1", "node_name": "n1", "worker_endpoint": "10.0.0.2:50052"}
+
+    async def _run():
+        # 1. Stop, exact expiry, replacement, lockout, rotation beating barrier -> 0 writes, 0 upserts
+        for reason in ("stop", "expiry", "replace", "lockout", "rotate"):
+            now_val[0] = 100.0
+            peers_store.clear()
+            monkeypatch.setattr(gateway_app, "_CLUSTER_KEY_EPOCH", 1)
+            mgr = gateway_app.ClusterPairingManager(
+                clock=lambda: now_val[0],
+                peer_upsert=lambda p: peers_store.append(p),
+            )
+            inv = _new_invite(deadline=280.0, epoch=1)
+            mgr._session = inv
+            w = _RecordingWriter()
+            gate = asyncio.Event()
+
+            async def _held_commit():
+                await gate.wait()
+                return await mgr._commit_and_drain(inv, w, dummy_finish, dict(dummy_peer))
+
+            task = asyncio.create_task(_held_commit())
+            await asyncio.sleep(0)
+
+            if reason == "stop":
+                await mgr.stop()
+            elif reason == "expiry":
+                now_val[0] = 280.0
+            elif reason == "replace":
+                mgr._session = _new_invite(pin="333444", deadline=300.0, epoch=1)
+            elif reason == "lockout":
+                for _ in range(gateway_app.PAIR_MAX_FAILED_ATTEMPTS):
+                    mgr._record_failed_attempt(inv)
+            elif reason == "rotate":
+                monkeypatch.setattr(gateway_app, "_CLUSTER_KEY_EPOCH", 2)
+
+            gate.set()
+            outcome, _ = await task
+            assert outcome in ("unavailable", "pin_exhausted"), f"{reason} produced {outcome}"
+            assert w.writes == [], f"{reason} must emit zero writes"
+            assert peers_store == [], f"{reason} must not upsert peer"
+
+        # 2. Old proof failure after replacement does not charge new invite
+        now_val[0] = 100.0
+        mgr = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        old_inv = _new_invite(pin="555666", deadline=280.0, epoch=1)
+        new_inv = _new_invite(pin="555666", deadline=300.0, epoch=1)
+        mgr._session = new_inv
+        counted, _, exhausted = mgr._record_failed_attempt(old_inv)
+        assert counted is False
+        assert exhausted is False
+        assert new_inv.failed_attempts == 0
+        assert mgr.pin_exhausted is False
+
+        # 3. Two competing finishes on same invite -> exactly 1 write, 1 upsert, 1 consumed
+        peers_store.clear()
+        monkeypatch.setattr(gateway_app, "_CLUSTER_KEY_EPOCH", 1)
+        mgr = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        inv = _new_invite()
+        mgr._session = inv
+        w_a, w_b = _RecordingWriter(), _RecordingWriter()
+        out_a, out_b = await asyncio.gather(
+            mgr._commit_and_drain(inv, w_a, dummy_finish, dict(dummy_peer)),
+            mgr._commit_and_drain(inv, w_b, dummy_finish, dict(dummy_peer)),
+        )
+        outcomes = sorted([out_a[0], out_b[0]])
+        assert outcomes == ["committed", "unavailable"]
+        assert len(w_a.writes) + len(w_b.writes) == 1
+        assert len(peers_store) == 1
+        assert inv.paired_count == 1
+        assert mgr.is_active() is False
+
+        # 4. Write failure retires invite with 0 upserts; peer-store error keeps invite consumed
+        peers_store.clear()
+        mgr_fail = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        inv_f = _new_invite()
+        mgr_fail._session = inv_f
+        w_bad = _RecordingWriter(fail_write=True)
+        out_bad, _ = await mgr_fail._commit_and_drain(inv_f, w_bad, dummy_finish, dict(dummy_peer))
+        assert out_bad == "write_failed"
+        assert inv_f.paired_count == 0
+        assert mgr_fail.is_active() is False
+        assert peers_store == []
+
+        def _failing_store(_p):
+            raise OSError("disk full")
+
+        mgr_pe = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=_failing_store)
+        inv_pe = _new_invite()
+        mgr_pe._session = inv_pe
+        w_ok = _RecordingWriter()
+        out_pe, err_pe = await mgr_pe._commit_and_drain(inv_pe, w_ok, dummy_finish, dict(dummy_peer))
+        assert out_pe == "committed_persist_error"
+        assert "disk full" in (err_pe or "")
+        assert len(w_ok.writes) == 1
+        assert inv_pe.paired_count == 1
+        assert mgr_pe.is_active() is False
+
+        # 5. Publication winning before stop retains enrollment and stop cleans up cleanly
+        peers_store.clear()
+        mgr_win = gateway_app.ClusterPairingManager(clock=lambda: now_val[0], peer_upsert=lambda p: peers_store.append(p))
+        inv_w = _new_invite()
+        mgr_win._session = inv_w
+        w_win = _RecordingWriter()
+        out_w, _ = await mgr_win._commit_and_drain(inv_w, w_win, dummy_finish, dict(dummy_peer))
+        await mgr_win.stop()
+        assert out_w == "committed"
+        assert len(peers_store) == 1
+        assert _json.loads(w_win.writes[0].decode())["op"] == "PAIR_FINISH"
+
+    asyncio.run(_run())
+
+
+def test_pairing_release_outgoing_join_revokes_host_at_publish_without_blocking_stop(monkeypatch, tmp_path):
+    """Outgoing join does not hold control lock across network exchange and revokes active invite before adopting credentials."""
+    import asyncio
+    import json as _json
+    import socket
+    import pairing_pake as pp
+
+    monkeypatch.setenv("AEROMESH_WORKER_SECRET", "1" * 64)
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "127.0.0.1")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        host_port = s.getsockname()[1]
+
+    async def _run():
+        mgr = gateway_app.ClusterPairingManager()
+        monkeypatch.setattr(gateway_app, "pairing_manager", mgr)
+        st = await mgr.start(bind_host="127.0.0.1", preferred_port=host_port)
+        hosted_port = st["session"]["port"]
+
+        join_entered_net = asyncio.Event()
+        release_remote_host = asyncio.Event()
+
+        async def _slow_remote_host(rd, wr):
+            hs = pp.Spake2HostSession("Remote-Host", "sid-remote", "654321")
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_INIT",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": "sid-remote",
+                "host_id": "Remote-Host",
+                "pB": hs.public_message_bytes().hex(),
+                "node_name": "Remote-Host",
+                "worker_endpoint": "10.9.9.9:50052",
+            }) + "\n").encode())
+            await wr.drain()
+            msg = _json.loads((await rd.readline()).decode())
+            join_entered_net.set()
+            await release_remote_host.wait()
+            ch, n, ct = hs.finish_and_seal(
+                msg["joiner_id"],
+                bytes.fromhex(msg["pA"]),
+                bytes.fromhex(msg["confirm_joiner"]),
+                _json.dumps({"worker_secret": "9" * 64, "key_epoch": 5}).encode(),
+            )
+            wr.write((_json.dumps({
+                "ok": True,
+                "op": "PAIR_FINISH",
+                "protocol": "aeromesh-pair-v2",
+                "version": 2,
+                "session_id": "sid-remote",
+                "confirm_host": ch.hex(),
+                "nonce": n.hex(),
+                "ciphertext": ct.hex(),
+            }) + "\n").encode())
+            await wr.drain()
+            wr.close()
+            await wr.wait_closed()
+
+        srv = await asyncio.start_server(_slow_remote_host, "127.0.0.1", 0)
+        rem_port = srv.sockets[0].getsockname()[1]
+        try:
+            join_task = asyncio.create_task(
+                gateway_app._join_pairing_host(host_raw=f"127.0.0.1:{rem_port}", pin_raw="654321")
+            )
+            await asyncio.wait_for(join_entered_net.wait(), timeout=15.0)
+            # Local Stop MUST NOT block while join is paused on remote network exchange
+            await asyncio.wait_for(mgr.stop(), timeout=1.0)
+            assert mgr.is_active() is False
+
+            # Restart another hosted invite and let outgoing join finish -> adopting credentials must revoke hosted invite
+            await mgr.start(bind_host="127.0.0.1", preferred_port=hosted_port)
+            assert mgr.is_active() is True
+            release_remote_host.set()
+            res = await asyncio.wait_for(join_task, timeout=15.0)
+            assert res["status"] == "paired"
+            assert mgr.is_active() is False
+        finally:
+            await mgr.stop()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())

@@ -3347,110 +3347,422 @@ async def _pair_write_json_line(writer: asyncio.StreamWriter, payload: dict) -> 
     await asyncio.wait_for(writer.drain(), timeout=8.0)
 
 
-class ClusterPairingManager:
-    def __init__(self):
-        self.server: Optional[asyncio.AbstractServer] = None
-        self.pin: str = ""
-        self.port: int = DEFAULT_PAIR_PORT
-        self.bind_host: str = "0.0.0.0"
-        self.transport_scope: str = "lan"
-        self.expires_at: float = 0.0
+class _PairInviteSession:
+    def __init__(
+        self,
+        *,
+        pin: str,
+        port: int,
+        bind_host: str,
+        transport_scope: str,
+        deadline: float,
+        captured_secret: str,
+        captured_key_epoch: int,
+        attempt_lock: Optional[asyncio.Lock] = None,
+        closed_event: Optional[asyncio.Event] = None,
+    ):
+        self.pin = pin
+        self.port = port
+        self.bind_host = bind_host
+        self.transport_scope = transport_scope
+        self.deadline = deadline
+        self.captured_secret = captured_secret
+        self.captured_key_epoch = captured_key_epoch
         self.failed_attempts: int = 0
         self.paired_count: int = 0
-        self.active: bool = False
+        self.active: bool = True
         self.pin_exhausted: bool = False
-        self._expiry_task: Optional[asyncio.Task] = None
-        self._loop_locks: dict = {}
+        self.revoked: bool = False
+        self.finish_owner: Optional[object] = None
+        self.server: Optional[asyncio.AbstractServer] = None
+        self.expiry_task: Optional[asyncio.Task] = None
+        self.pending_writers: set = set()
+        self.post_init_writers: set = set()
+        self.closed_event: Optional[asyncio.Event] = closed_event
+        self.attempt_lock: Optional[asyncio.Lock] = attempt_lock
 
-    def _get_lock(self) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        lock = self._loop_locks.get(id(loop))
-        if lock is None:
-            lock = asyncio.Lock()
-            self._loop_locks[id(loop)] = lock
-        return lock
 
-    def is_active(self) -> bool:
-        if self.active and time.time() >= self.expires_at:
-            self.active = False
-            self.pin = ""
-        return self.active
+class ClusterPairingManager:
+    def __init__(self, clock=None, peer_upsert=None):
+        self._session: Optional[_PairInviteSession] = None
+        self._clock = clock if clock is not None else time.monotonic
+        self._peer_upsert = peer_upsert if peer_upsert is not None else upsert_paired_peer
+        self._last_bind_host: str = "0.0.0.0"
+        self._last_transport_scope: str = "lan"
+        self._last_failed_attempts: int = 0
+        self._last_pin_exhausted: bool = False
 
-    async def stop(self) -> None:
-        self.active = False
-        self.pin = ""
-        if self._expiry_task and not self._expiry_task.done():
-            self._expiry_task.cancel()
-        self._expiry_task = None
-        if self.server is not None:
+    def _get_control_lock(self) -> asyncio.Lock:
+        return _get_rotation_lock()
+
+    def _authorize_invite_sync(self, invite: _PairInviteSession) -> Optional[str]:
+        if self._session is not invite:
+            if invite.pin_exhausted or invite.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS:
+                # Only surface pin_exhausted when not replaced by another invite
+                if self._session is None:
+                    return "pin_exhausted"
+            return "unavailable"
+        if invite.pin_exhausted or invite.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS:
+            return "pin_exhausted"
+        now = self._clock()
+        if (
+            invite.revoked
+            or not invite.active
+            or invite.paired_count > 0
+            or now >= invite.deadline
+            or _CLUSTER_KEY_EPOCH != invite.captured_key_epoch
+        ):
+            return "unavailable"
+        return None
+
+    def _invalidate_invite(
+        self,
+        expected: Optional[_PairInviteSession] = None,
+        *,
+        pin_exhausted: bool = False,
+    ) -> Optional[_PairInviteSession]:
+        inv = expected if expected is not None else self._session
+        if inv is None:
+            return None
+        inv.revoked = True
+        inv.active = False
+        inv.pin = ""
+        if pin_exhausted:
+            inv.pin_exhausted = True
+
+        if self._session is inv:
+            self._session = None
+            self._last_bind_host = inv.bind_host
+            self._last_transport_scope = inv.transport_scope
+            self._last_failed_attempts = inv.failed_attempts
+            self._last_pin_exhausted = inv.pin_exhausted
+
+        if inv.closed_event is not None:
+            inv.closed_event.set()
+        lockout_frame = None
+        if pin_exhausted and inv.post_init_writers:
+            lockout_frame = (
+                json.dumps(
+                    {
+                        "ok": False,
+                        "protocol": PAIR_PROTOCOL_V2,
+                        "version": PAIR_PROTOCOL_VERSION,
+                        "error": "pin_exhausted",
+                        "attempts_remaining": 0,
+                        "detail": "Too many invalid pairing attempts. Pairing session locked and closed.",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        for w in list(inv.pending_writers):
             try:
-                self.server.close()
-                await self.server.wait_closed()
+                if not w.is_closing():
+                    if lockout_frame is not None and w in inv.post_init_writers:
+                        w.write(lockout_frame)
+                    w.close()
             except Exception:
                 pass
-            self.server = None
+        inv.pending_writers.clear()
+        inv.post_init_writers.clear()
+
+        try:
+            cur_task = asyncio.current_task()
+        except RuntimeError:
+            cur_task = None
+        if inv.expiry_task is not None and not inv.expiry_task.done() and inv.expiry_task is not cur_task:
+            inv.expiry_task.cancel()
+
+        if inv.server is not None:
+            try:
+                inv.server.close()
+            except Exception:
+                pass
+        return inv
+
+    @staticmethod
+    async def _close_invite_resources(inv: Optional[_PairInviteSession]) -> None:
+        if inv is None:
+            return
+        if inv.server is not None:
+            try:
+                await inv.server.wait_closed()
+            except Exception:
+                pass
+
+    def is_active(self) -> bool:
+        inv = self._session
+        if inv is None:
+            return False
+        if self._authorize_invite_sync(inv) is not None:
+            self._invalidate_invite(inv)
+            return False
+        return True
+
+    @property
+    def active(self) -> bool:
+        return self.is_active()
+
+    @property
+    def pin(self) -> str:
+        return self._session.pin if self.is_active() and self._session is not None else ""
+
+    @property
+    def port(self) -> int:
+        return self._session.port if self._session is not None else DEFAULT_PAIR_PORT
+
+    @property
+    def bind_host(self) -> str:
+        return self._session.bind_host if self._session is not None else self._last_bind_host
+
+    @property
+    def transport_scope(self) -> str:
+        return self._session.transport_scope if self._session is not None else self._last_transport_scope
+
+    @property
+    def failed_attempts(self) -> int:
+        return self._session.failed_attempts if self._session is not None else self._last_failed_attempts
+
+    @property
+    def paired_count(self) -> int:
+        return self._session.paired_count if self._session is not None else 0
+
+    @property
+    def pin_exhausted(self) -> bool:
+        return self._session.pin_exhausted if self._session is not None else self._last_pin_exhausted
+
+    async def _stop_locked(self, expected: Optional[_PairInviteSession] = None) -> None:
+        inv = self._invalidate_invite(expected)
+        await self._close_invite_resources(inv)
+
+    async def stop(self) -> None:
+        async with self._get_control_lock():
+            await self._stop_locked()
 
     async def start(
         self,
         bind_host: Optional[str] = None,
         preferred_port: int = DEFAULT_PAIR_PORT,
     ) -> dict:
-        await self.stop()
-        _ensure_worker_secret()
+        async with self._get_control_lock():
+            await self._stop_locked()
+            captured_secret = _ensure_worker_secret()
+            captured_epoch = _CLUSTER_KEY_EPOCH
+            self._last_failed_attempts = 0
+            self._last_pin_exhausted = False
 
-        requested_bind = bind_host if bind_host is not None else "0.0.0.0"
-        resolved_bind, scope = _resolve_pair_bind_host(requested_bind)
+            requested_bind = bind_host if bind_host is not None else "0.0.0.0"
+            resolved_bind, scope = _resolve_pair_bind_host(requested_bind)
 
-        server = None
-        bound_port = preferred_port
-        for p in range(preferred_port, preferred_port + 6):
+            pin_val = f"{secrets.randbelow(1_000_000):06d}"
+            deadline = self._clock() + PAIR_SESSION_TTL_SECS
+            invite = _PairInviteSession(
+                pin=pin_val,
+                port=preferred_port,
+                bind_host=resolved_bind,
+                transport_scope=scope,
+                deadline=deadline,
+                captured_secret=captured_secret,
+                captured_key_epoch=captured_epoch,
+                attempt_lock=asyncio.Lock(),
+                closed_event=asyncio.Event(),
+            )
+
+            server = None
+            bound_port = preferred_port
+            for p in range(preferred_port, preferred_port + 6):
+                try:
+                    server = await asyncio.start_server(
+                        lambda rd, wr, _inv=invite: self._handle_client(rd, wr, invite=_inv),
+                        resolved_bind,
+                        p,
+                        start_serving=False,
+                    )
+                    bound_port = p
+                    break
+                except OSError:
+                    continue
+            if server is None:
+                raise RuntimeError(f"Could not bind pairing port {preferred_port} on {resolved_bind}.")
+
+            invite.port = bound_port
+            invite.server = server
+            self._last_bind_host = resolved_bind
+            self._last_transport_scope = scope
+            self._session = invite
+
+            async def _auto_expire(_inv: _PairInviteSession):
+                try:
+                    delay = max(0.0, _inv.deadline - self._clock())
+                    await asyncio.sleep(delay)
+                    async with self._get_control_lock():
+                        await self._stop_locked(expected=_inv)
+                except asyncio.CancelledError:
+                    pass
+
+            invite.expiry_task = asyncio.create_task(_auto_expire(invite))
+            await server.start_serving()
+            return self.status_payload()
+
+    def _record_failed_attempt(self, invite: _PairInviteSession):
+        if self._authorize_invite_sync(invite) is not None:
+            return False, 0, False
+        invite.failed_attempts += 1
+        if invite.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS:
+            self._invalidate_invite(invite, pin_exhausted=True)
+            return True, 0, True
+        rem = max(0, PAIR_MAX_FAILED_ATTEMPTS - invite.failed_attempts)
+        return True, rem, False
+
+    def _commit_finish_sync(
+        self,
+        invite: _PairInviteSession,
+        writer,
+        raw_bytes: bytes,
+        peer_record: dict,
+        conn_token: object,
+    ):
+        err = self._authorize_invite_sync(invite)
+        if err is not None:
+            if err == "unavailable" and self._session is invite:
+                self._invalidate_invite(invite)
+            return err, None
+        if invite.finish_owner is not None and invite.finish_owner is not conn_token:
+            return "unavailable", None
+        try:
+            if writer.is_closing():
+                self._invalidate_invite(invite)
+                return "write_failed", "Peer writer closed before PAIR_FINISH write."
+        except Exception as exc:
+            self._invalidate_invite(invite)
+            return "write_failed", str(exc)
+
+        invite.finish_owner = conn_token
+        try:
+            writer.write(raw_bytes)
+        except Exception as exc:
+            self._invalidate_invite(invite)
+            logger.warning(
+                "PAIR_FINISH local write failed (%s); invite retired without peer upsert.",
+                type(exc).__name__,
+            )
+            return "write_failed", str(exc)
+
+        invite.pending_writers.discard(writer)
+        invite.paired_count += 1
+        self._invalidate_invite(invite)
+
+        try:
+            self._peer_upsert(peer_record)
+        except Exception as exc:
+            logger.warning(
+                "PAIR_FINISH accepted by writer, but paired_peers persistence failed (%s): %s",
+                type(exc).__name__,
+                exc,
+            )
+            return "committed_persist_error", str(exc)
+        return "committed", None
+
+    async def _commit_and_drain(
+        self,
+        invite: _PairInviteSession,
+        writer,
+        finish_payload: dict,
+        peer_record: dict,
+    ):
+        raw = (json.dumps(finish_payload) + "\n").encode("utf-8")
+        outcome, detail = self._commit_finish_sync(invite, writer, raw, peer_record, object())
+        if outcome in ("committed", "committed_persist_error"):
             try:
-                server = await asyncio.start_server(self._handle_client, resolved_bind, p)
-                bound_port = p
-                break
-            except OSError:
-                continue
-        if server is None:
-            raise RuntimeError(f"Could not bind pairing port {preferred_port} on {resolved_bind}.")
-
-        self.server = server
-        self.port = bound_port
-        self.bind_host = resolved_bind
-        self.transport_scope = scope
-        self.pin = f"{secrets.randbelow(1_000_000):06d}"
-        self.expires_at = time.time() + PAIR_SESSION_TTL_SECS
-        self.failed_attempts = 0
-        self.paired_count = 0
-        self.pin_exhausted = False
-        self.active = True
-
-        async def _auto_expire():
-            try:
-                await asyncio.sleep(PAIR_SESSION_TTL_SECS)
-                await self.stop()
-            except asyncio.CancelledError:
+                remaining = max(0.05, min(8.0, invite.deadline - self._clock()))
+                await asyncio.wait_for(writer.drain(), timeout=remaining)
+            except Exception:
                 pass
+            if invite.server is not None:
+                asyncio.create_task(self._close_invite_resources(invite))
+        return outcome, detail
 
-        self._expiry_task = asyncio.create_task(_auto_expire())
-        return self.status_payload()
+    async def _read_line_until_revoked(
+        self,
+        reader: asyncio.StreamReader,
+        invite: _PairInviteSession,
+    ) -> Optional[dict]:
+        rem = min(20.0, invite.deadline - self._clock())
+        if rem <= 0 or invite.revoked or self._session is not invite:
+            return None
+        if invite.closed_event is None:
+            invite.closed_event = asyncio.Event()
+        if invite.closed_event.is_set():
+            return None
 
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        read_task = asyncio.create_task(_pair_read_json_line(reader))
+        wait_close_task = asyncio.create_task(invite.closed_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {read_task, wait_close_task},
+                timeout=rem,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if read_task in done:
+                return read_task.result()
+            return None
+        except (asyncio.IncompleteReadError, ValueError, asyncio.TimeoutError, Exception):
+            return None
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        invite: Optional[_PairInviteSession] = None,
+    ) -> None:
+        inv = invite if invite is not None else self._session
+        if inv is None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        inv.pending_writers.add(writer)
         peer_info = writer.get_extra_info("peername")
         peer_ip = peer_info[0] if isinstance(peer_info, tuple) and peer_info else "127.0.0.1"
         pake_session: Optional[pairing_pake.Spake2HostSession] = None
+        if inv.attempt_lock is None:
+            inv.attempt_lock = asyncio.Lock()
         try:
+            if self._authorize_invite_sync(inv) is not None:
+                err_code = "pin_exhausted" if inv.pin_exhausted else "pairing_session_unavailable"
+                await _pair_write_json_line(
+                    writer,
+                    {
+                        "ok": False,
+                        "protocol": PAIR_PROTOCOL_V2,
+                        "version": PAIR_PROTOCOL_VERSION,
+                        "error": err_code,
+                        "detail": "Pairing session expired, exhausted, or already consumed.",
+                    },
+                )
+                return
+
             wifi_ip = get_local_wifi_ip()
             ts_ip = get_tailscale_ip()
             node_name = _local_node_name()
             gpu = get_gpu_summary()
             models = _local_llm_models()
             worker_ep = _preferred_worker_endpoint(wifi_ip, ts_ip)
-            secret = _ensure_worker_secret()
+            secret = inv.captured_secret
+            key_epoch = inv.captured_key_epoch
             fp = _secret_fingerprint(secret)
 
-            async with self._get_lock():
-                if not self.is_active() or self.pin_exhausted or self.paired_count > 0:
-                    err_code = "pin_exhausted" if self.pin_exhausted else "pairing_session_unavailable"
+            async with inv.attempt_lock:
+                auth_err = self._authorize_invite_sync(inv)
+                if auth_err is not None:
+                    err_code = "pin_exhausted" if auth_err == "pin_exhausted" else "pairing_session_unavailable"
                     await _pair_write_json_line(
                         writer,
                         {
@@ -3463,8 +3775,8 @@ class ClusterPairingManager:
                     )
                     return
                 session_id = secrets.token_hex(16)
-                pin_snapshot = self.pin
-                now = time.time()
+                pin_snapshot = inv.pin
+                expires_in_secs = max(0, int(inv.deadline - self._clock()))
                 pake_session = await asyncio.to_thread(
                     pairing_pake.Spake2HostSession,
                     node_name,
@@ -3489,16 +3801,15 @@ class ClusterPairingManager:
                     "worker_endpoint": worker_ep,
                     "models": models,
                     "cluster_fingerprint": fp,
-                    "transport_scope": self.transport_scope,
-                    "expires_in": max(0, int(self.expires_at - now)),
+                    "transport_scope": inv.transport_scope,
+                    "expires_in": expires_in_secs,
                 },
             )
+            inv.post_init_writers.add(writer)
 
-            try:
-                msg = await _pair_read_json_line(reader)
-            except (asyncio.IncompleteReadError, ValueError):
-                return
-
+            msg = await self._read_line_until_revoked(reader, inv)
+            inv.pending_writers.discard(writer)
+            inv.post_init_writers.discard(writer)
             if not isinstance(msg, dict):
                 return
 
@@ -3514,10 +3825,10 @@ class ClusterPairingManager:
                         "gpu": gpu,
                         "wifi_ip": wifi_ip,
                         "tailscale_ip": ts_ip,
-                        "pair_port": self.port,
-                        "expires_in": max(0, int(self.expires_at - time.time())),
+                        "pair_port": inv.port,
+                        "expires_in": max(0, int(inv.deadline - self._clock())),
                         "cluster_fingerprint": fp,
-                        "transport_scope": self.transport_scope,
+                        "transport_scope": inv.transport_scope,
                     },
                 )
                 return
@@ -3566,15 +3877,15 @@ class ClusterPairingManager:
                 {
                     "worker_secret": secret,
                     "cluster_fingerprint": fp,
-                    "key_epoch": _CLUSTER_KEY_EPOCH,
+                    "key_epoch": key_epoch,
                     "host_id": node_name,
                 }
             ).encode("utf-8")
 
-            should_stop = False
-            async with self._get_lock():
-                if not self.is_active() or self.pin_exhausted or self.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS or self.paired_count > 0:
-                    err_code = "pin_exhausted" if self.pin_exhausted else "pairing_session_unavailable"
+            async with inv.attempt_lock:
+                auth_err = self._authorize_invite_sync(inv)
+                if auth_err is not None:
+                    err_code = "pin_exhausted" if auth_err == "pin_exhausted" else "pairing_session_unavailable"
                     await _pair_write_json_line(
                         writer,
                         {
@@ -3592,12 +3903,19 @@ class ClusterPairingManager:
                         joiner_id, pa_bytes, confirm_joiner, secret_payload
                     )
                 except pairing_pake.PakeError as exc:
-                    self.failed_attempts += 1
-                    if self.failed_attempts >= PAIR_MAX_FAILED_ATTEMPTS:
-                        self.pin_exhausted = True
-                        self.active = False
-                        self.pin = ""
-                        should_stop = True
+                    counted, rem, exhausted = self._record_failed_attempt(inv)
+                    if not counted:
+                        await _pair_write_json_line(
+                            writer,
+                            {
+                                "ok": False,
+                                "protocol": PAIR_PROTOCOL_V2,
+                                "version": PAIR_PROTOCOL_VERSION,
+                                "error": "pairing_session_unavailable",
+                                "detail": "Pairing session locked, expired, or already completed.",
+                            },
+                        )
+                    elif exhausted:
                         await _pair_write_json_line(
                             writer,
                             {
@@ -3609,8 +3927,9 @@ class ClusterPairingManager:
                                 "detail": "Too many invalid pairing attempts. Pairing session locked and closed.",
                             },
                         )
+                        if inv.server is not None:
+                            asyncio.create_task(self._close_invite_resources(inv))
                     else:
-                        rem = max(0, PAIR_MAX_FAILED_ATTEMPTS - self.failed_attempts)
                         err_out = "invalid_point" if exc.code == "invalid_point" else "invalid_pin"
                         await _pair_write_json_line(
                             writer,
@@ -3623,15 +3942,7 @@ class ClusterPairingManager:
                                 "detail": f"Invalid pairing credentials ({rem} attempts remaining).",
                             },
                         )
-                    if should_stop:
-                        asyncio.create_task(self.stop())
                     return
-
-                # Single-use consumption on first successful authenticated join.
-                self.paired_count += 1
-                self.active = False
-                self.pin = ""
-                should_stop = True
 
             peer_wifi = str(msg.get("wifi_ip", "")).strip()
             if not peer_wifi or peer_wifi == "127.0.0.1":
@@ -3642,39 +3953,47 @@ class ClusterPairingManager:
                 peer_ep = _preferred_worker_endpoint(peer_wifi, peer_ts)
             peer_models = [str(m) for m in (msg.get("models") or []) if isinstance(m, str)][:100]
             ts_now = int(time.time())
-            upsert_paired_peer(
-                {
-                    "id": hashlib.sha256(peer_ep.encode("utf-8")).digest()[:6].hex(),
-                    "node_name": str(msg.get("node_name") or joiner_id)[:80],
-                    "gpu": str(msg.get("gpu", "GPU / CPU"))[:120],
-                    "wifi_ip": peer_wifi,
-                    "tailscale_ip": peer_ts,
-                    "worker_endpoint": peer_ep,
-                    "models": peer_models,
-                    "cluster_fingerprint": fp,
-                    "paired_at": ts_now,
-                    "last_seen_at": ts_now,
-                }
-            )
+            prepared_peer = {
+                "id": hashlib.sha256(peer_ep.encode("utf-8")).digest()[:6].hex(),
+                "node_name": str(msg.get("node_name") or joiner_id)[:80],
+                "gpu": str(msg.get("gpu", "GPU / CPU"))[:120],
+                "wifi_ip": peer_wifi,
+                "tailscale_ip": peer_ts,
+                "worker_endpoint": peer_ep,
+                "models": peer_models,
+                "cluster_fingerprint": fp,
+                "paired_at": ts_now,
+                "last_seen_at": ts_now,
+            }
+            finish_payload = {
+                "ok": True,
+                "op": "PAIR_FINISH",
+                "protocol": PAIR_PROTOCOL_V2,
+                "version": PAIR_PROTOCOL_VERSION,
+                "session_id": session_id,
+                "confirm_host": confirm_host.hex(),
+                "nonce": nonce.hex(),
+                "ciphertext": ciphertext.hex(),
+            }
 
-            await _pair_write_json_line(
-                writer,
-                {
-                    "ok": True,
-                    "op": "PAIR_FINISH",
-                    "protocol": PAIR_PROTOCOL_V2,
-                    "version": PAIR_PROTOCOL_VERSION,
-                    "session_id": session_id,
-                    "confirm_host": confirm_host.hex(),
-                    "nonce": nonce.hex(),
-                    "ciphertext": ciphertext.hex(),
-                },
-            )
-            if should_stop:
-                asyncio.create_task(self.stop())
+            outcome, _ = await self._commit_and_drain(inv, writer, finish_payload, prepared_peer)
+            if outcome in ("unavailable", "pin_exhausted"):
+                err_code = "pin_exhausted" if outcome == "pin_exhausted" else "pairing_session_unavailable"
+                await _pair_write_json_line(
+                    writer,
+                    {
+                        "ok": False,
+                        "protocol": PAIR_PROTOCOL_V2,
+                        "version": PAIR_PROTOCOL_VERSION,
+                        "error": err_code,
+                        "detail": "Pairing session locked, expired, or already completed.",
+                    },
+                )
         except Exception:
             pass
         finally:
+            inv.pending_writers.discard(writer)
+            inv.post_init_writers.discard(writer)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -3687,27 +4006,29 @@ class ClusterPairingManager:
         wifi_ip = get_local_wifi_ip()
         ts_ip = get_tailscale_ip()
         local_models = _local_llm_models()
-        now = time.time()
-        _, default_scope = _resolve_pair_bind_host(self.bind_host, ts_ip) if not self.is_active() else (self.bind_host, self.transport_scope)
+        is_live = self.is_active()
+        inv = self._session if is_live else None
+        _, default_scope = _resolve_pair_bind_host(self.bind_host, ts_ip) if inv is None else (inv.bind_host, inv.transport_scope)
 
         session_obj = None
-        if self.is_active():
+        if inv is not None:
             primary_host = ts_ip if _is_tailscale_ipv4(ts_ip) else wifi_ip
+            rem_secs = max(0, int(inv.deadline - self._clock()))
             session_obj = {
                 "active": True,
                 "protocol": PAIR_PROTOCOL_V2,
                 "protocol_version": PAIR_PROTOCOL_VERSION,
-                "transport_scope": self.transport_scope,
-                "pin": self.pin,
-                "pin_formatted": _format_pin_display(self.pin),
-                "port": self.port,
-                "expires_in": max(0, int(self.expires_at - now)),
-                "failed_attempts": self.failed_attempts,
+                "transport_scope": inv.transport_scope,
+                "pin": inv.pin,
+                "pin_formatted": _format_pin_display(inv.pin),
+                "port": inv.port,
+                "expires_in": rem_secs,
+                "failed_attempts": inv.failed_attempts,
                 "max_attempts": PAIR_MAX_FAILED_ATTEMPTS,
-                "paired_count": self.paired_count,
-                "pin_exhausted": self.pin_exhausted,
-                "invite_code": f"AERO-{primary_host}:{self.port}-{self.pin}",
-                "invite_lan": f"AERO-{wifi_ip}:{self.port}-{self.pin}",
+                "paired_count": inv.paired_count,
+                "pin_exhausted": inv.pin_exhausted,
+                "invite_code": f"AERO-{primary_host}:{inv.port}-{inv.pin}",
+                "invite_lan": f"AERO-{wifi_ip}:{inv.port}-{inv.pin}",
             }
 
         peers_out = []
@@ -3734,7 +4055,7 @@ class ClusterPairingManager:
             "cluster_fingerprint": fp,
             "protocol": PAIR_PROTOCOL_V2,
             "protocol_version": PAIR_PROTOCOL_VERSION,
-            "transport_scope": self.transport_scope if self.is_active() else default_scope,
+            "transport_scope": inv.transport_scope if inv is not None else default_scope,
             "overlay_only": os.getenv("AEROMESH_PAIRING_BIND_OVERLAY_ONLY", "").strip().lower() in ("1", "true", "yes", "on"),
             "pin_exhausted": self.pin_exhausted,
             "local_models": local_models,
@@ -3838,9 +4159,6 @@ async def _join_pairing_host(invite_code: str = "", host_raw: str = "", pin_raw:
         if len(new_secret) < 16:
             raise ValueError("Host did not provide a valid cluster secret.")
 
-        _upsert_env_var("AEROMESH_WORKER_SECRET", new_secret)
-        fp = _secret_fingerprint(new_secret)
-
         host_name = str(init_msg.get("node_name") or host)[:80]
         host_gpu = str(init_msg.get("gpu") or "GPU / CPU")[:120]
         host_wifi = str(init_msg.get("wifi_ip") or host)
@@ -3849,21 +4167,28 @@ async def _join_pairing_host(invite_code: str = "", host_raw: str = "", pin_raw:
         if not host_ep or host_ep.startswith("127.0.0.1"):
             host_ep = f"{host}:50052"
         host_models = [str(m) for m in (init_msg.get("models") or []) if isinstance(m, str)][:100]
+        fp = _secret_fingerprint(new_secret)
         ts_now = int(time.time())
-        upsert_paired_peer(
-            {
-                "id": hashlib.sha256(host_ep.encode("utf-8")).digest()[:6].hex(),
-                "node_name": host_name,
-                "gpu": host_gpu,
-                "wifi_ip": host_wifi,
-                "tailscale_ip": host_ts,
-                "worker_endpoint": host_ep,
-                "models": host_models,
-                "cluster_fingerprint": fp,
-                "paired_at": ts_now,
-                "last_seen_at": ts_now,
-            }
-        )
+        peer_record = {
+            "id": hashlib.sha256(host_ep.encode("utf-8")).digest()[:6].hex(),
+            "node_name": host_name,
+            "gpu": host_gpu,
+            "wifi_ip": host_wifi,
+            "tailscale_ip": host_ts,
+            "worker_endpoint": host_ep,
+            "models": host_models,
+            "cluster_fingerprint": fp,
+            "paired_at": ts_now,
+            "last_seen_at": ts_now,
+        }
+
+        global _CLUSTER_KEY_EPOCH
+        async with _get_rotation_lock():
+            await pairing_manager._stop_locked()
+            _upsert_env_var("AEROMESH_WORKER_SECRET", new_secret)
+            _CLUSTER_KEY_EPOCH += 1
+            _upsert_env_var("AEROMESH_KEY_EPOCH", str(_CLUSTER_KEY_EPOCH))
+            upsert_paired_peer(peer_record)
 
         return {
             "status": "paired",
@@ -3977,16 +4302,17 @@ async def cluster_pair_discover():
     return JSONResponse(status_code=200, content={"pairing_hosts": hosts})
 
 
-_ROTATION_LOOP_LOCKS: dict = {}
+import weakref
+_ROTATION_LOOP_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 _CLUSTER_KEY_EPOCH = int(os.getenv("AEROMESH_KEY_EPOCH", "1") or "1")
 
 
 def _get_rotation_lock() -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    lock = _ROTATION_LOOP_LOCKS.get(id(loop))
+    lock = _ROTATION_LOOP_LOCKS.get(loop)
     if lock is None:
         lock = asyncio.Lock()
-        _ROTATION_LOOP_LOCKS[id(loop)] = lock
+        _ROTATION_LOOP_LOCKS[loop] = lock
     return lock
 
 
@@ -3994,7 +4320,7 @@ def _get_rotation_lock() -> asyncio.Lock:
 async def cluster_pair_rotate():
     global _CLUSTER_KEY_EPOCH
     async with _get_rotation_lock():
-        await pairing_manager.stop()
+        await pairing_manager._stop_locked()
         new_secret = secrets.token_hex(32)
         _CLUSTER_KEY_EPOCH += 1
         new_epoch = _CLUSTER_KEY_EPOCH

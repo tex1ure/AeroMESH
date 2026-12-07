@@ -30,7 +30,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tracing::warn;
 
 pub const DEFAULT_PAIR_PORT: u16 = 50053;
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -52,19 +53,55 @@ pub struct PairedPeer {
     pub last_seen_at: u64,
 }
 
-#[derive(Clone)]
 pub struct ActivePairSession {
     pub pin: String,
     pub port: u16,
     pub bind_host: String,
     pub transport_scope: String,
+    pub deadline: tokio::time::Instant,
     pub expires_at: u64,
+    pub captured_secret: String,
+    pub captured_key_epoch: u64,
     pub failed_attempts: Arc<AtomicU32>,
     pub paired_count: Arc<AtomicU32>,
     pub active: Arc<AtomicBool>,
     pub pin_exhausted: Arc<AtomicBool>,
+    pub finish_owner: AtomicU64,
     pub attempt_lock: Arc<tokio::sync::Mutex<()>>,
-    pub shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    pub revoked_tx: watch::Sender<bool>,
+}
+
+impl ActivePairSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_deadline(
+        pin: String,
+        port: u16,
+        bind_host: String,
+        transport_scope: String,
+        deadline: tokio::time::Instant,
+        expires_at: u64,
+        captured_secret: String,
+        captured_key_epoch: u64,
+    ) -> Self {
+        let (revoked_tx, _) = watch::channel(false);
+        Self {
+            pin,
+            port,
+            bind_host,
+            transport_scope,
+            deadline,
+            expires_at,
+            captured_secret,
+            captured_key_epoch,
+            failed_attempts: Arc::new(AtomicU32::new(0)),
+            paired_count: Arc::new(AtomicU32::new(0)),
+            active: Arc::new(AtomicBool::new(true)),
+            pin_exhausted: Arc::new(AtomicBool::new(false)),
+            finish_owner: AtomicU64::new(0),
+            attempt_lock: Arc::new(tokio::sync::Mutex::new(())),
+            revoked_tx,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,11 +125,13 @@ pub trait ManagedWorkerCoordinator: Send + Sync {
 
 #[derive(Clone)]
 pub struct PairingState {
-    pub session: Arc<Mutex<Option<ActivePairSession>>>,
+    pub session: Arc<Mutex<Option<Arc<ActivePairSession>>>>,
     pub key_epoch: Arc<AtomicU64>,
     pub rotation_lock: Arc<tokio::sync::Mutex<()>>,
     pub coordinator: Option<Arc<dyn ManagedWorkerCoordinator>>,
     pub last_pin_exhausted: Arc<AtomicBool>,
+    pub clock: Arc<dyn Fn() -> tokio::time::Instant + Send + Sync>,
+    pub peer_upsert: Arc<dyn Fn(PairedPeer) -> Result<(), String> + Send + Sync>,
 }
 
 impl Default for PairingState {
@@ -108,6 +147,8 @@ impl Default for PairingState {
             rotation_lock: Arc::new(tokio::sync::Mutex::new(())),
             coordinator: None,
             last_pin_exhausted: Arc::new(AtomicBool::new(false)),
+            clock: Arc::new(tokio::time::Instant::now),
+            peer_upsert: Arc::new(|peer| upsert_paired_peer(peer).map(|_| ())),
         }
     }
 }
@@ -392,17 +433,20 @@ pub fn load_paired_peers() -> Vec<PairedPeer> {
     serde_json::from_str::<Vec<PairedPeer>>(&raw).unwrap_or_default()
 }
 
-pub fn save_paired_peers(peers: &[PairedPeer]) {
+pub fn save_paired_peers(peers: &[PairedPeer]) -> Result<(), String> {
     let path = aeromesh_core::paired_peers_file();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating paired_peers directory: {}", e))?;
     }
-    if let Ok(payload) = serde_json::to_string_pretty(peers) {
-        let _ = std::fs::write(&path, payload);
-    }
+    let payload = serde_json::to_string_pretty(peers)
+        .map_err(|e| format!("Failed serializing paired peers: {}", e))?;
+    std::fs::write(&path, payload)
+        .map_err(|e| format!("Failed writing paired_peers store: {}", e))?;
+    Ok(())
 }
 
-pub fn upsert_paired_peer(peer: PairedPeer) -> Vec<PairedPeer> {
+pub fn upsert_paired_peer(peer: PairedPeer) -> Result<Vec<PairedPeer>, String> {
     let mut peers = load_paired_peers();
     if let Some(existing) = peers.iter_mut().find(|p| {
         p.id == peer.id
@@ -412,15 +456,15 @@ pub fn upsert_paired_peer(peer: PairedPeer) -> Vec<PairedPeer> {
     } else {
         peers.insert(0, peer);
     }
-    save_paired_peers(&peers);
-    peers
+    save_paired_peers(&peers)?;
+    Ok(peers)
 }
 
 pub fn remove_paired_peer(id_or_endpoint: &str) -> Vec<PairedPeer> {
     let target = id_or_endpoint.trim();
     let mut peers = load_paired_peers();
     peers.retain(|p| p.id != target && p.worker_endpoint != target);
-    save_paired_peers(&peers);
+    let _ = save_paired_peers(&peers);
     peers
 }
 
@@ -537,16 +581,292 @@ async fn write_json_line(
 }
 
 // ---------------------------------------------------------------------------
-// Host Pairing Session TCP Listener (`0.0.0.0:50053`)
+// Host Pairing Session TCP Listener & Lifecycle Gate (`0.0.0.0:50053`)
 // ---------------------------------------------------------------------------
+
+static NEXT_PAIR_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+trait PairFrameWriter: Send {
+    fn try_write_frame(&mut self, buf: &[u8]) -> std::io::Result<usize>;
+    fn wait_writable<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>>;
+}
+
+impl PairFrameWriter for tokio::net::tcp::WriteHalf<'_> {
+    fn try_write_frame(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.try_write(buf)
+    }
+
+    fn wait_writable<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { self.writable().await })
+    }
+}
+
+#[derive(Debug)]
+enum FailedAttemptOutcome {
+    Remaining(u32),
+    Exhausted,
+    Stale,
+}
+
+#[derive(Debug)]
+enum FinishCommitOutcome {
+    Committed,
+    CommittedWithPersistError(String),
+    Rejected(&'static str),
+    WriteFailed(String),
+}
+
+fn mark_invite_terminal_in_guard(
+    guard: &mut Option<Arc<ActivePairSession>>,
+    expected: &Arc<ActivePairSession>,
+    last_pin_exhausted: Option<&AtomicBool>,
+    mark_pin_exhausted: bool,
+) -> bool {
+    expected.active.store(false, Ordering::Relaxed);
+    if mark_pin_exhausted {
+        expected.pin_exhausted.store(true, Ordering::Relaxed);
+    }
+    let _ = expected.revoked_tx.send(true);
+    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+        *guard = None;
+        if mark_pin_exhausted {
+            if let Some(flag) = last_pin_exhausted {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn invalidate_session(
+    state: &PairingState,
+    expected: &Arc<ActivePairSession>,
+    mark_pin_exhausted: bool,
+) -> bool {
+    if let Ok(mut guard) = state.session.lock() {
+        mark_invite_terminal_in_guard(
+            &mut guard,
+            expected,
+            Some(&state.last_pin_exhausted),
+            mark_pin_exhausted,
+        )
+    } else {
+        expected.active.store(false, Ordering::Relaxed);
+        if mark_pin_exhausted {
+            expected.pin_exhausted.store(true, Ordering::Relaxed);
+        }
+        let _ = expected.revoked_tx.send(true);
+        false
+    }
+}
+
+fn invalidate_active_session(state: &PairingState) {
+    if let Ok(mut guard) = state.session.lock() {
+        if let Some(prev) = guard.take() {
+            prev.active.store(false, Ordering::Relaxed);
+            let _ = prev.revoked_tx.send(true);
+        }
+    }
+}
+
+fn authorize_invite_locked(
+    guard: &Option<Arc<ActivePairSession>>,
+    expected: &Arc<ActivePairSession>,
+    state: &PairingState,
+    now: tokio::time::Instant,
+) -> Result<(), &'static str> {
+    match guard.as_ref() {
+        Some(cur) if !Arc::ptr_eq(cur, expected) => return Err("pairing_session_unavailable"),
+        _ => {}
+    }
+    if expected.pin_exhausted.load(Ordering::Relaxed)
+        || expected.failed_attempts.load(Ordering::Relaxed) >= PAIR_MAX_FAILED_ATTEMPTS
+    {
+        return Err("pin_exhausted");
+    }
+    if guard.is_none()
+        || !expected.active.load(Ordering::Relaxed)
+        || expected.paired_count.load(Ordering::Relaxed) > 0
+        || now >= expected.deadline
+        || state.key_epoch.load(Ordering::SeqCst) != expected.captured_key_epoch
+    {
+        return Err("pairing_session_unavailable");
+    }
+    Ok(())
+}
+
+fn record_failed_attempt_if_current(
+    state: &PairingState,
+    expected: &Arc<ActivePairSession>,
+) -> FailedAttemptOutcome {
+    let Ok(mut guard) = state.session.lock() else {
+        return FailedAttemptOutcome::Stale;
+    };
+    let now = (state.clock)();
+    if authorize_invite_locked(&guard, expected, state, now).is_err() {
+        return FailedAttemptOutcome::Stale;
+    }
+    let fails = expected.failed_attempts.fetch_add(1, Ordering::Relaxed) + 1;
+    if fails >= PAIR_MAX_FAILED_ATTEMPTS {
+        mark_invite_terminal_in_guard(&mut guard, expected, Some(&state.last_pin_exhausted), true);
+        FailedAttemptOutcome::Exhausted
+    } else {
+        FailedAttemptOutcome::Remaining(PAIR_MAX_FAILED_ATTEMPTS.saturating_sub(fails))
+    }
+}
+
+async fn authorize_and_commit_finish<W: PairFrameWriter>(
+    state: &PairingState,
+    expected: &Arc<ActivePairSession>,
+    writer: &mut W,
+    conn_id: u64,
+    finish_payload: &Value,
+    peer: PairedPeer,
+    write_timeout: Duration,
+) -> FinishCommitOutcome {
+    let mut raw = match serde_json::to_string(finish_payload) {
+        Ok(s) => s,
+        Err(e) => {
+            invalidate_session(state, expected, false);
+            return FinishCommitOutcome::WriteFailed(e.to_string());
+        }
+    };
+    raw.push('\n');
+    let bytes = raw.into_bytes();
+
+    let start_now = (state.clock)();
+    let op_deadline = expected.deadline.min(start_now + write_timeout);
+    let mut written: usize = 0;
+    let mut revoked_rx = expected.revoked_tx.subscribe();
+
+    loop {
+        enum Step {
+            Committed,
+            NeedWritable,
+            Outcome(FinishCommitOutcome),
+        }
+
+        let step = {
+            let Ok(mut guard) = state.session.lock() else {
+                return FinishCommitOutcome::Rejected("pairing_session_unavailable");
+            };
+            let now = (state.clock)();
+            if let Err(err_code) = authorize_invite_locked(&guard, expected, state, now) {
+                if written > 0 || guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, expected)) {
+                    let exhaust = err_code == "pin_exhausted";
+                    mark_invite_terminal_in_guard(
+                        &mut guard,
+                        expected,
+                        Some(&state.last_pin_exhausted),
+                        exhaust,
+                    );
+                }
+                Step::Outcome(FinishCommitOutcome::Rejected(err_code))
+            } else {
+                let owner = expected.finish_owner.load(Ordering::Relaxed);
+                if owner != 0 && owner != conn_id {
+                    Step::Outcome(FinishCommitOutcome::Rejected("pairing_session_unavailable"))
+                } else {
+                    if owner == 0 {
+                        expected.finish_owner.store(conn_id, Ordering::Relaxed);
+                    }
+                    match writer.try_write_frame(&bytes[written..]) {
+                        Ok(0) => {
+                            mark_invite_terminal_in_guard(
+                                &mut guard,
+                                expected,
+                                Some(&state.last_pin_exhausted),
+                                false,
+                            );
+                            Step::Outcome(FinishCommitOutcome::WriteFailed(
+                                "Peer closed connection during PAIR_FINISH write.".to_string(),
+                            ))
+                        }
+                        Ok(n) => {
+                            written += n;
+                            if written >= bytes.len() {
+                                expected.paired_count.fetch_add(1, Ordering::Relaxed);
+                                mark_invite_terminal_in_guard(
+                                    &mut guard,
+                                    expected,
+                                    Some(&state.last_pin_exhausted),
+                                    false,
+                                );
+                                Step::Committed
+                            } else {
+                                Step::NeedWritable
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Step::NeedWritable,
+                        Err(e) => {
+                            mark_invite_terminal_in_guard(
+                                &mut guard,
+                                expected,
+                                Some(&state.last_pin_exhausted),
+                                false,
+                            );
+                            Step::Outcome(FinishCommitOutcome::WriteFailed(format!(
+                                "Socket write error during PAIR_FINISH: {}",
+                                e
+                            )))
+                        }
+                    }
+                }
+            }
+        };
+
+        match step {
+            Step::Committed => break,
+            Step::Outcome(o) => return o,
+            Step::NeedWritable => {
+                let now_wait = (state.clock)();
+                let remaining = op_deadline.saturating_duration_since(now_wait);
+                if remaining.is_zero() {
+                    invalidate_session(state, expected, false);
+                    return FinishCommitOutcome::Rejected("pairing_session_unavailable");
+                }
+                tokio::select! {
+                    biased;
+                    _ = revoked_rx.changed(), if !*revoked_rx.borrow() => {
+                        invalidate_session(state, expected, false);
+                        return FinishCommitOutcome::Rejected("pairing_session_unavailable");
+                    }
+                    _ = tokio::time::sleep(remaining) => {
+                        invalidate_session(state, expected, false);
+                        return FinishCommitOutcome::WriteFailed("Timed out waiting for PAIR_FINISH socket writability.".to_string());
+                    }
+                    wres = writer.wait_writable() => {
+                        if let Err(e) = wres {
+                            invalidate_session(state, expected, false);
+                            return FinishCommitOutcome::WriteFailed(format!("Socket writability wait error: {}", e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(e) = (state.peer_upsert)(peer) {
+        warn!(error = %e, conn_id = conn_id, "PAIR_FINISH accepted by writer, but paired_peers persistence failed");
+        return FinishCommitOutcome::CommittedWithPersistError(e);
+    }
+    FinishCommitOutcome::Committed
+}
 
 async fn handle_pair_client(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
-    session: ActivePairSession,
-    key_epoch: u64,
-    last_pin_exhausted: Arc<AtomicBool>,
+    state: PairingState,
+    session: Arc<ActivePairSession>,
 ) {
+    let conn_id = NEXT_PAIR_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let mut revoked_rx = session.revoked_tx.subscribe();
     let (rd, mut wr) = stream.split();
     let mut reader = BufReader::new(rd);
 
@@ -556,24 +876,19 @@ async fn handle_pair_client(
     let gpu = local_gpu_summary();
     let models = local_llm_models();
     let worker_endpoint = preferred_worker_endpoint(&wifi_ip, &ts_ip);
-    let secret = current_worker_secret();
+    let secret = session.captured_secret.clone();
+    let key_epoch = session.captured_key_epoch;
     let fp = secret_fingerprint(&secret);
 
-    let (session_id, pake_session) = {
+    let (session_id, pake_session, expires_in_secs) = {
         let _guard = session.attempt_lock.lock().await;
-        let now = now_unix_secs();
-        let exhausted = session.pin_exhausted.load(Ordering::Relaxed);
-        let consumed = session.paired_count.load(Ordering::Relaxed) > 0;
-        if exhausted
-            || consumed
-            || !session.active.load(Ordering::Relaxed)
-            || now >= session.expires_at
-        {
-            let err_code = if exhausted {
-                "pin_exhausted"
-            } else {
-                "pairing_session_unavailable"
+        let auth_err = {
+            let Ok(guard) = state.session.lock() else {
+                return;
             };
+            authorize_invite_locked(&guard, &session, &state, (state.clock)()).err()
+        };
+        if let Some(err_code) = auth_err {
             let _ = write_json_line(
                 &mut wr,
                 &json!({
@@ -592,12 +907,16 @@ async fn handle_pair_client(
         let pin_copy = session.pin.clone();
         let host_copy = node_name.clone();
         let sid_copy = sid.clone();
+        let exp_secs = session
+            .deadline
+            .saturating_duration_since((state.clock)())
+            .as_secs();
         let pake_res = tokio::task::spawn_blocking(move || {
             Spake2HostSession::new(host_copy, sid_copy, &pin_copy)
         })
         .await;
         match pake_res {
-            Ok(Ok(pake)) => (sid, pake),
+            Ok(Ok(pake)) => (sid, pake, exp_secs),
             _ => return,
         }
     };
@@ -618,15 +937,29 @@ async fn handle_pair_client(
         "models": models,
         "cluster_fingerprint": fp,
         "transport_scope": session.transport_scope,
-        "expires_in": session.expires_at.saturating_sub(now_unix_secs())
+        "expires_in": expires_in_secs
     });
     if write_json_line(&mut wr, &init_banner).await.is_err() {
         return;
     }
 
-    let auth_msg = match read_bounded_json_line(&mut reader).await {
-        Ok(v) => v,
-        Err(_) => return,
+    let auth_msg = if *revoked_rx.borrow() {
+        return;
+    } else {
+        let now_rd = (state.clock)();
+        let rem_rd = session.deadline.saturating_duration_since(now_rd);
+        if rem_rd.is_zero() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = revoked_rx.changed() => return,
+            _ = tokio::time::sleep(rem_rd) => return,
+            res = read_bounded_json_line(&mut reader) => match res {
+                Ok(v) => v,
+                Err(_) => return,
+            }
+        }
     };
 
     let op = auth_msg.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -643,7 +976,7 @@ async fn handle_pair_client(
                 "tailscale_ip": ts_ip,
                 "pair_port": session.port,
                 "transport_scope": session.transport_scope,
-                "expires_in": session.expires_at.saturating_sub(now_unix_secs()),
+                "expires_in": session.deadline.saturating_duration_since((state.clock)()).as_secs(),
                 "cluster_fingerprint": fp
             }),
         )
@@ -720,21 +1053,13 @@ async fn handle_pair_client(
 
     let finish_out = {
         let _guard = session.attempt_lock.lock().await;
-        let now = now_unix_secs();
-        let exhausted = session.pin_exhausted.load(Ordering::Relaxed);
-        let fails_so_far = session.failed_attempts.load(Ordering::Relaxed);
-        let consumed = session.paired_count.load(Ordering::Relaxed) > 0;
-        if exhausted
-            || fails_so_far >= PAIR_MAX_FAILED_ATTEMPTS
-            || consumed
-            || !session.active.load(Ordering::Relaxed)
-            || now >= session.expires_at
-        {
-            let err_code = if exhausted || fails_so_far >= PAIR_MAX_FAILED_ATTEMPTS {
-                "pin_exhausted"
-            } else {
-                "pairing_session_unavailable"
+        let auth_err = {
+            let Ok(guard) = state.session.lock() else {
+                return;
             };
+            authorize_invite_locked(&guard, &session, &state, (state.clock)()).err()
+        };
+        if let Some(err_code) = auth_err {
             let _ = write_json_line(
                 &mut wr,
                 &json!({
@@ -755,61 +1080,63 @@ async fn handle_pair_client(
             &confirm_joiner,
             secret_payload.as_bytes(),
         ) {
-            Ok(out) => {
-                session.paired_count.fetch_add(1, Ordering::Relaxed);
-                session.active.store(false, Ordering::Relaxed);
-                out
-            }
+            Ok(out) => out,
             Err(e) => {
-                let fails = session.failed_attempts.fetch_add(1, Ordering::Relaxed) + 1;
-                if fails >= PAIR_MAX_FAILED_ATTEMPTS {
-                    session.pin_exhausted.store(true, Ordering::Relaxed);
-                    last_pin_exhausted.store(true, Ordering::Relaxed);
-                    session.active.store(false, Ordering::Relaxed);
-                    if let Ok(mut tx) = session.shutdown_tx.lock() {
-                        if let Some(s) = tx.take() {
-                            let _ = s.send(());
-                        }
+                match record_failed_attempt_if_current(&state, &session) {
+                    FailedAttemptOutcome::Exhausted => {
+                        let _ = write_json_line(
+                            &mut wr,
+                            &json!({
+                                "ok": false,
+                                "protocol": PAIR_PROTOCOL_V2,
+                                "version": PAIR_PROTOCOL_VERSION,
+                                "error": "pin_exhausted",
+                                "attempts_remaining": 0,
+                                "detail": "Too many invalid pairing attempts. Pairing session locked and closed."
+                            }),
+                        )
+                        .await;
                     }
-                    let _ = write_json_line(
-                        &mut wr,
-                        &json!({
-                            "ok": false,
-                            "protocol": PAIR_PROTOCOL_V2,
-                            "version": PAIR_PROTOCOL_VERSION,
-                            "error": "pin_exhausted",
-                            "attempts_remaining": 0,
-                            "detail": "Too many invalid pairing attempts. Pairing session locked and closed."
-                        }),
-                    )
-                    .await;
-                } else {
-                    let remaining = PAIR_MAX_FAILED_ATTEMPTS.saturating_sub(fails);
-                    let err_str = e.to_string();
-                    let err_code = if err_str.contains("point") || err_str.contains("curve") {
-                        "invalid_point"
-                    } else {
-                        "invalid_pin"
-                    };
-                    let _ = write_json_line(
-                        &mut wr,
-                        &json!({
-                            "ok": false,
-                            "protocol": PAIR_PROTOCOL_V2,
-                            "version": PAIR_PROTOCOL_VERSION,
-                            "error": err_code,
-                            "attempts_remaining": remaining,
-                            "detail": format!("Invalid pairing credentials ({} attempts remaining).", remaining)
-                        }),
-                    )
-                    .await;
+                    FailedAttemptOutcome::Remaining(remaining) => {
+                        let err_str = e.to_string();
+                        let err_code = if err_str.contains("point") || err_str.contains("curve") {
+                            "invalid_point"
+                        } else {
+                            "invalid_pin"
+                        };
+                        let _ = write_json_line(
+                            &mut wr,
+                            &json!({
+                                "ok": false,
+                                "protocol": PAIR_PROTOCOL_V2,
+                                "version": PAIR_PROTOCOL_VERSION,
+                                "error": err_code,
+                                "attempts_remaining": remaining,
+                                "detail": format!("Invalid pairing credentials ({} attempts remaining).", remaining)
+                            }),
+                        )
+                        .await;
+                    }
+                    FailedAttemptOutcome::Stale => {
+                        let _ = write_json_line(
+                            &mut wr,
+                            &json!({
+                                "ok": false,
+                                "protocol": PAIR_PROTOCOL_V2,
+                                "version": PAIR_PROTOCOL_VERSION,
+                                "error": "pairing_session_unavailable",
+                                "detail": "Pairing session locked, expired, or already completed."
+                            }),
+                        )
+                        .await;
+                    }
                 }
                 return;
             }
         }
     };
 
-    // Record joining peer in local paired_peers.json
+    // Prepare peer record before the gated commit section.
     let peer_node_name = auth_msg
         .get("node_name")
         .and_then(|v| v.as_str())
@@ -854,7 +1181,7 @@ async fn handle_pair_client(
 
     let peer_id = hex::encode(&Sha256::digest(peer_worker_ep.as_bytes())[..6]);
     let ts_now = now_unix_secs();
-    upsert_paired_peer(PairedPeer {
+    let prepared_peer = PairedPeer {
         id: peer_id,
         node_name: peer_node_name,
         gpu: peer_gpu,
@@ -865,27 +1192,52 @@ async fn handle_pair_client(
         cluster_fingerprint: fp,
         paired_at: ts_now,
         last_seen_at: ts_now,
+    };
+
+    let finish_frame = json!({
+        "ok": true,
+        "op": "PAIR_FINISH",
+        "protocol": PAIR_PROTOCOL_V2,
+        "version": PAIR_PROTOCOL_VERSION,
+        "session_id": session_id,
+        "confirm_host": hex::encode(finish_out.confirm_host),
+        "nonce": hex::encode(finish_out.nonce),
+        "ciphertext": hex::encode(finish_out.ciphertext)
     });
 
-    let _ = write_json_line(
+    match authorize_and_commit_finish(
+        &state,
+        &session,
         &mut wr,
-        &json!({
-            "ok": true,
-            "op": "PAIR_FINISH",
-            "protocol": PAIR_PROTOCOL_V2,
-            "version": PAIR_PROTOCOL_VERSION,
-            "session_id": session_id,
-            "confirm_host": hex::encode(finish_out.confirm_host),
-            "nonce": hex::encode(finish_out.nonce),
-            "ciphertext": hex::encode(finish_out.ciphertext)
-        }),
+        conn_id,
+        &finish_frame,
+        prepared_peer,
+        Duration::from_secs(8),
     )
-    .await;
-
-    // Close ephemeral listener cleanly after single-use consumption.
-    if let Ok(mut tx) = session.shutdown_tx.lock() {
-        if let Some(s) = tx.take() {
-            let _ = s.send(());
+    .await
+    {
+        FinishCommitOutcome::Committed => {
+            let _ = wr.flush().await;
+        }
+        FinishCommitOutcome::CommittedWithPersistError(err_msg) => {
+            warn!(error = %err_msg, conn_id = conn_id, "PAIR_FINISH accepted by writer, but peer store write failed");
+            let _ = wr.flush().await;
+        }
+        FinishCommitOutcome::Rejected(err_code) => {
+            let _ = write_json_line(
+                &mut wr,
+                &json!({
+                    "ok": false,
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "error": err_code,
+                    "detail": "Pairing session locked, expired, or already completed."
+                }),
+            )
+            .await;
+        }
+        FinishCommitOutcome::WriteFailed(err_msg) => {
+            warn!(error = %err_msg, conn_id = conn_id, "PAIR_FINISH local write failed; invite retired");
         }
     }
 }
@@ -900,17 +1252,19 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
     let wifi_ip = local_wifi_ip();
     let ts_ip = local_tailscale_ip();
     let local_models = local_llm_models();
-    let now = now_unix_secs();
+    let now_inst = (state.clock)();
     let (_, default_scope) = resolve_pair_bind_host(None, &ts_ip)
         .unwrap_or_else(|_| ("0.0.0.0".to_string(), "lan".to_string()));
 
     let mut active_scope = default_scope;
     let mut active_session_json = Value::Null;
     if let Ok(mut guard) = state.session.lock() {
-        if let Some(sess) = guard.as_ref() {
+        if let Some(sess) = guard.as_ref().cloned() {
             let alive = sess.active.load(Ordering::Relaxed)
                 && !sess.pin_exhausted.load(Ordering::Relaxed)
-                && now < sess.expires_at;
+                && sess.paired_count.load(Ordering::Relaxed) == 0
+                && now_inst < sess.deadline
+                && state.key_epoch.load(Ordering::SeqCst) == sess.captured_key_epoch;
             if alive {
                 active_scope = sess.transport_scope.clone();
                 let primary_host = if is_tailscale_ipv4(&ts_ip) {
@@ -928,7 +1282,7 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
                     "pin": sess.pin,
                     "pin_formatted": format_pin_display(&sess.pin),
                     "port": sess.port,
-                    "expires_in": sess.expires_at.saturating_sub(now),
+                    "expires_in": sess.deadline.saturating_duration_since(now_inst).as_secs(),
                     "failed_attempts": sess.failed_attempts.load(Ordering::Relaxed),
                     "max_attempts": PAIR_MAX_FAILED_ATTEMPTS,
                     "paired_count": sess.paired_count.load(Ordering::Relaxed),
@@ -937,7 +1291,12 @@ pub fn build_pair_status_payload(state: &PairingState) -> Value {
                     "invite_lan": invite_lan
                 });
             } else {
-                *guard = None;
+                mark_invite_terminal_in_guard(
+                    &mut guard,
+                    &sess,
+                    Some(&state.last_pin_exhausted),
+                    false,
+                );
             }
         }
     }
@@ -993,17 +1352,9 @@ pub async fn get_pair_status(State(state): State<PairingState>) -> impl IntoResp
 }
 
 pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResponse {
-    // Stop any previous active session cleanly
-    if let Ok(mut guard) = state.session.lock() {
-        if let Some(prev) = guard.take() {
-            prev.active.store(false, Ordering::Relaxed);
-            if let Ok(mut tx) = prev.shutdown_tx.lock() {
-                if let Some(s) = tx.take() {
-                    let _ = s.send(());
-                }
-            }
-        }
-    }
+    let _ctrl_guard = state.rotation_lock.lock().await;
+    // Stop any previous active session cleanly before starting replacement invite
+    invalidate_active_session(&state);
 
     let ts_ip = local_tailscale_ip();
     let (bind_host, transport_scope) = match resolve_pair_bind_host(None, &ts_ip) {
@@ -1033,23 +1384,23 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
     };
 
     let pin = generate_six_digit_pin();
+    let now_inst = (state.clock)();
+    let deadline = now_inst + Duration::from_secs(PAIR_SESSION_TTL_SECS);
     let expires_at = now_unix_secs() + PAIR_SESSION_TTL_SECS;
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let captured_secret = current_worker_secret();
+    let captured_key_epoch = state.key_epoch.load(Ordering::SeqCst);
     state.last_pin_exhausted.store(false, Ordering::Relaxed);
 
-    let session = ActivePairSession {
+    let session = Arc::new(ActivePairSession::new_with_deadline(
         pin,
-        port: bound_port,
+        bound_port,
         bind_host,
         transport_scope,
+        deadline,
         expires_at,
-        failed_attempts: Arc::new(AtomicU32::new(0)),
-        paired_count: Arc::new(AtomicU32::new(0)),
-        active: Arc::new(AtomicBool::new(true)),
-        pin_exhausted: Arc::new(AtomicBool::new(false)),
-        attempt_lock: Arc::new(tokio::sync::Mutex::new(())),
-        shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
-    };
+        captured_secret,
+        captured_key_epoch,
+    ));
 
     if let Ok(mut guard) = state.session.lock() {
         *guard = Some(session.clone());
@@ -1057,42 +1408,40 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
 
     let state_clone = state.clone();
     let sess_loop = session.clone();
-    let key_epoch = state.key_epoch.load(Ordering::Relaxed);
-    let last_exhausted = state.last_pin_exhausted.clone();
+    let mut revoked_rx = sess_loop.revoked_tx.subscribe();
     tokio::spawn(async move {
-        let sleep_ttl = tokio::time::sleep(Duration::from_secs(PAIR_SESSION_TTL_SECS));
+        let sleep_ttl = tokio::time::sleep_until(sess_loop.deadline);
         tokio::pin!(sleep_ttl);
 
         loop {
+            if *revoked_rx.borrow() || !sess_loop.active.load(Ordering::Relaxed) {
+                break;
+            }
             tokio::select! {
-                _ = &mut shutdown_rx => {
-                    break;
+                biased;
+                _ = revoked_rx.changed() => {
+                    if *revoked_rx.borrow() {
+                        break;
+                    }
                 }
                 _ = &mut sleep_ttl => {
                     break;
                 }
                 accept_res = listener.accept() => {
-                    if !sess_loop.active.load(Ordering::Relaxed) {
+                    if *revoked_rx.borrow() || !sess_loop.active.load(Ordering::Relaxed) {
                         break;
                     }
                     if let Ok((stream, addr)) = accept_res {
+                        let st_ref = state_clone.clone();
                         let s_ref = sess_loop.clone();
-                        let lex_ref = last_exhausted.clone();
                         tokio::spawn(async move {
-                            handle_pair_client(stream, addr, s_ref, key_epoch, lex_ref).await;
+                            handle_pair_client(stream, addr, st_ref, s_ref).await;
                         });
                     }
                 }
             }
         }
-        sess_loop.active.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = state_clone.session.lock() {
-            if let Some(cur) = guard.as_ref() {
-                if cur.pin == sess_loop.pin {
-                    *guard = None;
-                }
-            }
-        }
+        invalidate_session(&state_clone, &sess_loop, false);
     });
 
     (
@@ -1102,16 +1451,8 @@ pub async fn post_pair_start(State(state): State<PairingState>) -> impl IntoResp
 }
 
 pub async fn post_pair_stop(State(state): State<PairingState>) -> impl IntoResponse {
-    if let Ok(mut guard) = state.session.lock() {
-        if let Some(prev) = guard.take() {
-            prev.active.store(false, Ordering::Relaxed);
-            if let Ok(mut tx) = prev.shutdown_tx.lock() {
-                if let Some(s) = tx.take() {
-                    let _ = s.send(());
-                }
-            }
-        }
-    }
+    let _ctrl_guard = state.rotation_lock.lock().await;
+    invalidate_active_session(&state);
     (
         StatusCode::OK,
         Json(json!({"status": "stopped", "pair_status": build_pair_status_payload(&state)})),
@@ -1377,13 +1718,6 @@ pub async fn post_pair_join(
         );
     }
 
-    if let Err(e) = aeromesh_core::upsert_env_var("AEROMESH_WORKER_SECRET", new_secret) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": format!("Synced secret could not be saved to .env: {}", e)})),
-        );
-    }
-
     let fp = secret_fingerprint(new_secret);
     let host_name = init_msg
         .get("node_name")
@@ -1424,7 +1758,7 @@ pub async fn post_pair_join(
 
     let peer_id = hex::encode(&Sha256::digest(host_worker_ep.as_bytes())[..6]);
     let ts_now = now_unix_secs();
-    upsert_paired_peer(PairedPeer {
+    let joined_peer = PairedPeer {
         id: peer_id,
         node_name: host_name.clone(),
         gpu: host_gpu,
@@ -1435,7 +1769,31 @@ pub async fn post_pair_join(
         cluster_fingerprint: fp.clone(),
         paired_at: ts_now,
         last_seen_at: ts_now,
-    });
+    };
+
+    // Acquire host control lock only at credential publication time so slow
+    // outgoing network exchanges never delay local Stop.
+    {
+        let _ctrl_guard = state.rotation_lock.lock().await;
+        invalidate_active_session(&state);
+        if let Err(e) = aeromesh_core::upsert_env_var("AEROMESH_WORKER_SECRET", new_secret) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": format!("Synced secret could not be saved to .env: {}", e)})),
+            );
+        }
+        let next_epoch = state.key_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = aeromesh_core::upsert_env_var("AEROMESH_KEY_EPOCH", &next_epoch.to_string());
+        if let Err(e) = (state.peer_upsert)(joined_peer) {
+            warn!(error = %e, "Outgoing pairing credential adopted, but saving paired_peers store failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    json!({"detail": format!("Cluster secret synced, but paired peer store could not be saved: {}", e)}),
+                ),
+            );
+        }
+    }
 
     (
         StatusCode::OK,
@@ -1553,16 +1911,7 @@ pub async fn post_pair_rotate_secret(State(state): State<PairingState>) -> impl 
     let _rot_guard = state.rotation_lock.lock().await;
 
     // Close any active pairing session first so old code cannot leak the new secret
-    if let Ok(mut guard) = state.session.lock() {
-        if let Some(prev) = guard.take() {
-            prev.active.store(false, Ordering::Relaxed);
-            if let Ok(mut tx) = prev.shutdown_tx.lock() {
-                if let Some(s) = tx.take() {
-                    let _ = s.send(());
-                }
-            }
-        }
-    }
+    invalidate_active_session(&state);
 
     let new_secret = hex::encode(random_bytes::<32>());
     let new_epoch = state.key_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1720,33 +2069,36 @@ mod tests {
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let session = ActivePairSession {
-            pin: "482915".to_string(),
+        let state = PairingState::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(PAIR_SESSION_TTL_SECS);
+        let session = Arc::new(ActivePairSession::new_with_deadline(
+            "482915".to_string(),
             port,
-            bind_host: "127.0.0.1".to_string(),
-            transport_scope: "loopback".to_string(),
-            expires_at: now_unix_secs() + PAIR_SESSION_TTL_SECS,
-            failed_attempts: Arc::new(AtomicU32::new(0)),
-            paired_count: Arc::new(AtomicU32::new(0)),
-            active: Arc::new(AtomicBool::new(true)),
-            pin_exhausted: Arc::new(AtomicBool::new(false)),
-            attempt_lock: Arc::new(tokio::sync::Mutex::new(())),
-            shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
-        };
-        let last_ex = Arc::new(AtomicBool::new(false));
+            "127.0.0.1".to_string(),
+            "loopback".to_string(),
+            deadline,
+            now_unix_secs() + PAIR_SESSION_TTL_SECS,
+            "test-secret-key-for-v2-pairing-1234".to_string(),
+            state.key_epoch.load(Ordering::SeqCst),
+        ));
+        *state.session.lock().unwrap() = Some(session.clone());
+        let st_accept = state.clone();
         let sess_accept = session.clone();
-        let ex_accept = last_ex.clone();
+        let mut revoked_rx = sess_accept.revoked_tx.subscribe();
         tokio::spawn(async move {
             loop {
+                if *revoked_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = &mut shutdown_rx => break,
+                    biased;
+                    _ = revoked_rx.changed() => break,
                     res = listener.accept() => {
                         let Ok((sock, addr)) = res else { break };
+                        let st_c = st_accept.clone();
                         let sr = sess_accept.clone();
-                        let er = ex_accept.clone();
                         tokio::spawn(async move {
-                            handle_pair_client(sock, addr, sr, 1, er).await;
+                            handle_pair_client(sock, addr, st_c, sr).await;
                         });
                     }
                 }
@@ -1807,6 +2159,531 @@ mod tests {
             }
         }
         assert!(session.pin_exhausted.load(Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[derive(Clone)]
+    struct MockPairClock(Arc<std::sync::Mutex<tokio::time::Instant>>);
+
+    impl MockPairClock {
+        fn new(t: tokio::time::Instant) -> Self {
+            Self(Arc::new(std::sync::Mutex::new(t)))
+        }
+        fn now(&self) -> tokio::time::Instant {
+            *self.0.lock().unwrap()
+        }
+        fn advance_to(&self, t: tokio::time::Instant) {
+            *self.0.lock().unwrap() = t;
+        }
+    }
+
+    struct MockPairWriter {
+        chunks: Vec<Vec<u8>>,
+        written_bytes: Vec<u8>,
+        max_per_write: usize,
+        would_block_count: usize,
+        fail_after_bytes: Option<usize>,
+        closed: bool,
+        notify_writable: Arc<tokio::sync::Notify>,
+    }
+
+    impl MockPairWriter {
+        fn new() -> Self {
+            Self {
+                chunks: Vec::new(),
+                written_bytes: Vec::new(),
+                max_per_write: usize::MAX,
+                would_block_count: 0,
+                fail_after_bytes: None,
+                closed: false,
+                notify_writable: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    impl PairFrameWriter for MockPairWriter {
+        fn try_write_frame(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.closed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "writer closed",
+                ));
+            }
+            if let Some(limit) = self.fail_after_bytes {
+                if self.written_bytes.len() >= limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected failure",
+                    ));
+                }
+            }
+            if self.would_block_count > 0 {
+                self.would_block_count -= 1;
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.max_per_write);
+            if let Some(limit) = self.fail_after_bytes {
+                let remaining = limit.saturating_sub(self.written_bytes.len());
+                let take = n.min(remaining);
+                if take == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "injected partial failure",
+                    ));
+                }
+                self.chunks.push(buf[..take].to_vec());
+                self.written_bytes.extend_from_slice(&buf[..take]);
+                return Ok(take);
+            }
+            self.chunks.push(buf[..n].to_vec());
+            self.written_bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn wait_writable<'a>(
+            &'a mut self,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+            let n = self.notify_writable.clone();
+            Box::pin(async move {
+                n.notify_one();
+                tokio::task::yield_now().await;
+                Ok(())
+            })
+        }
+    }
+
+    fn make_test_state_with_store(
+        clock: MockPairClock,
+        store: Arc<std::sync::Mutex<Vec<PairedPeer>>>,
+        fail_store: bool,
+    ) -> PairingState {
+        let mut st = PairingState::default();
+        st.clock = Arc::new(move || clock.now());
+        st.peer_upsert = Arc::new(move |peer| {
+            if fail_store {
+                return Err("disk full".to_string());
+            }
+            store.lock().unwrap().push(peer);
+            Ok(())
+        });
+        st
+    }
+
+    fn dummy_peer(name: &str) -> PairedPeer {
+        PairedPeer {
+            id: format!("id-{}", name),
+            node_name: name.to_string(),
+            gpu: "RTX 4060".to_string(),
+            wifi_ip: "10.0.0.2".to_string(),
+            tailscale_ip: "Not Connected".to_string(),
+            worker_endpoint: "10.0.0.2:50052".to_string(),
+            models: vec![],
+            cluster_fingerprint: "KEY-ABCD-EF01".to_string(),
+            paired_at: 1,
+            last_seen_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn pairing_release_invite_identity_same_pin_exact_deadline_and_wake() {
+        let base = tokio::time::Instant::now();
+        let clock = MockPairClock::new(base);
+        let store = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = make_test_state_with_store(clock.clone(), store, false);
+
+        let inv1 = Arc::new(ActivePairSession::new_with_deadline(
+            "482915".into(),
+            50053,
+            "127.0.0.1".into(),
+            "loopback".into(),
+            base + Duration::from_secs(180),
+            1000 + 180,
+            "sec".into(),
+            1,
+        ));
+        let inv2 = Arc::new(ActivePairSession::new_with_deadline(
+            "482915".into(),
+            50054,
+            "127.0.0.1".into(),
+            "loopback".into(),
+            base + Duration::from_secs(200),
+            1000 + 200,
+            "sec".into(),
+            1,
+        ));
+
+        let mut rx1 = inv1.revoked_tx.subscribe();
+        {
+            let mut g = state.session.lock().unwrap();
+            *g = Some(inv2.clone());
+        }
+
+        // Cleanup of stale inv1 with identical PIN must not clear or mutate inv2
+        invalidate_session(&state, &inv1, false);
+        assert!(rx1.changed().await.is_ok());
+        assert!(*rx1.borrow());
+        {
+            let g = state.session.lock().unwrap();
+            assert!(g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &inv2)));
+            assert!(inv2.active.load(Ordering::Relaxed));
+            assert_eq!(inv2.failed_attempts.load(Ordering::Relaxed), 0);
+        }
+
+        // Exact deadline equality is expired
+        clock.advance_to(base + Duration::from_secs(200));
+        let mut wr = MockPairWriter::new();
+        let dummy_fin = json!({"ok": true, "op": "PAIR_FINISH", "protocol": PAIR_PROTOCOL_V2, "version": PAIR_PROTOCOL_VERSION, "session_id": "s1"});
+        let outcome = authorize_and_commit_finish(
+            &state,
+            &inv2,
+            &mut wr,
+            1,
+            &dummy_fin,
+            dummy_peer("p1"),
+            Duration::from_secs(8),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            FinishCommitOutcome::Rejected("pairing_session_unavailable")
+        ));
+        assert!(wr.written_bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pairing_release_gates_races_competing_finishes_and_write_failures() {
+        let dummy_fin = json!({"ok": true, "op": "PAIR_FINISH", "protocol": PAIR_PROTOCOL_V2, "version": PAIR_PROTOCOL_VERSION, "session_id": "s1"});
+
+        // 1. Stop, exact expiry, replacement, lockout, rotation beating barrier -> zero writes & zero upserts
+        for reason in ["stop", "expiry", "replace", "lockout", "rotate"] {
+            let base = tokio::time::Instant::now();
+            let clock = MockPairClock::new(base);
+            let store = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let state = make_test_state_with_store(clock.clone(), store.clone(), false);
+            let inv = Arc::new(ActivePairSession::new_with_deadline(
+                "111222".into(),
+                50053,
+                "127.0.0.1".into(),
+                "loopback".into(),
+                base + Duration::from_secs(180),
+                1180,
+                "sec".into(),
+                1,
+            ));
+            *state.session.lock().unwrap() = Some(inv.clone());
+
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let gate_c = gate.clone();
+            let st_c = state.clone();
+            let inv_c = inv.clone();
+            let fin_c = dummy_fin.clone();
+            let h = tokio::spawn(async move {
+                let mut wr = MockPairWriter::new();
+                gate_c.notified().await;
+                let res = authorize_and_commit_finish(
+                    &st_c,
+                    &inv_c,
+                    &mut wr,
+                    1,
+                    &fin_c,
+                    dummy_peer(reason),
+                    Duration::from_secs(8),
+                )
+                .await;
+                (res, wr.written_bytes)
+            });
+            tokio::task::yield_now().await;
+
+            match reason {
+                "stop" => invalidate_active_session(&state),
+                "expiry" => clock.advance_to(base + Duration::from_secs(180)),
+                "replace" => {
+                    let next = Arc::new(ActivePairSession::new_with_deadline(
+                        "333444".into(),
+                        50053,
+                        "127.0.0.1".into(),
+                        "loopback".into(),
+                        base + Duration::from_secs(200),
+                        1200,
+                        "sec".into(),
+                        1,
+                    ));
+                    *state.session.lock().unwrap() = Some(next);
+                }
+                "lockout" => {
+                    for _ in 0..PAIR_MAX_FAILED_ATTEMPTS {
+                        record_failed_attempt_if_current(&state, &inv);
+                    }
+                }
+                "rotate" => {
+                    state.key_epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => unreachable!(),
+            }
+            gate.notify_one();
+            let (out, bytes) = h.await.unwrap();
+            assert!(
+                matches!(
+                    out,
+                    FinishCommitOutcome::Rejected("pairing_session_unavailable")
+                        | FinishCommitOutcome::Rejected("pin_exhausted")
+                ),
+                "reason={} got {:?}",
+                reason,
+                out
+            );
+            assert!(bytes.is_empty(), "reason={} emitted bytes", reason);
+            assert!(
+                store.lock().unwrap().is_empty(),
+                "reason={} upserted peer",
+                reason
+            );
+        }
+
+        // 2. Old proof failure after replacement does not mutate new invite
+        let base = tokio::time::Instant::now();
+        let clock = MockPairClock::new(base);
+        let store = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = make_test_state_with_store(clock.clone(), store.clone(), false);
+        let old_inv = Arc::new(ActivePairSession::new_with_deadline(
+            "123456".into(),
+            50053,
+            "127.0.0.1".into(),
+            "loopback".into(),
+            base + Duration::from_secs(180),
+            1180,
+            "sec".into(),
+            1,
+        ));
+        let new_inv = Arc::new(ActivePairSession::new_with_deadline(
+            "123456".into(),
+            50053,
+            "127.0.0.1".into(),
+            "loopback".into(),
+            base + Duration::from_secs(200),
+            1200,
+            "sec".into(),
+            1,
+        ));
+        *state.session.lock().unwrap() = Some(new_inv.clone());
+        let fail_out = record_failed_attempt_if_current(&state, &old_inv);
+        assert!(matches!(fail_out, FailedAttemptOutcome::Stale));
+        assert_eq!(new_inv.failed_attempts.load(Ordering::Relaxed), 0);
+        assert!(!state.last_pin_exhausted.load(Ordering::Relaxed));
+
+        // 3. Competing finishes on same invite -> 1 write, 1 upsert, 1 consumed
+        let inv_comp = new_inv.clone();
+        let mut wr_a = MockPairWriter::new();
+        let mut wr_b = MockPairWriter::new();
+        let (o1, o2) = tokio::join!(
+            authorize_and_commit_finish(
+                &state,
+                &inv_comp,
+                &mut wr_a,
+                1,
+                &dummy_fin,
+                dummy_peer("A"),
+                Duration::from_secs(8),
+            ),
+            authorize_and_commit_finish(
+                &state,
+                &inv_comp,
+                &mut wr_b,
+                2,
+                &dummy_fin,
+                dummy_peer("B"),
+                Duration::from_secs(8),
+            ),
+        );
+        let committed_cnt = [
+            matches!(o1, FinishCommitOutcome::Committed),
+            matches!(o2, FinishCommitOutcome::Committed),
+        ]
+        .into_iter()
+        .filter(|x| *x)
+        .count();
+        let rejected_cnt = [
+            matches!(
+                o1,
+                FinishCommitOutcome::Rejected("pairing_session_unavailable")
+            ),
+            matches!(
+                o2,
+                FinishCommitOutcome::Rejected("pairing_session_unavailable")
+            ),
+        ]
+        .into_iter()
+        .filter(|x| *x)
+        .count();
+        assert_eq!(committed_cnt, 1);
+        assert_eq!(rejected_cnt, 1);
+        assert_eq!(store.lock().unwrap().len(), 1);
+        assert_eq!(inv_comp.paired_count.load(Ordering::Relaxed), 1);
+
+        // 4. Partial write interrupted by revocation / failure -> retires invite, 0 peer upsert
+        let store2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state2 = make_test_state_with_store(clock.clone(), store2.clone(), false);
+        let inv_part = Arc::new(ActivePairSession::new_with_deadline(
+            "654321".into(),
+            50053,
+            "127.0.0.1".into(),
+            "loopback".into(),
+            base + Duration::from_secs(180),
+            1180,
+            "sec".into(),
+            1,
+        ));
+        *state2.session.lock().unwrap() = Some(inv_part.clone());
+        let mut wr_part = MockPairWriter::new();
+        wr_part.max_per_write = 10;
+        wr_part.fail_after_bytes = Some(10);
+        let out_part = authorize_and_commit_finish(
+            &state2,
+            &inv_part,
+            &mut wr_part,
+            1,
+            &dummy_fin,
+            dummy_peer("partial"),
+            Duration::from_secs(8),
+        )
+        .await;
+        assert!(matches!(out_part, FinishCommitOutcome::WriteFailed(_)));
+        assert_eq!(inv_part.paired_count.load(Ordering::Relaxed), 0);
+        assert!(!inv_part.active.load(Ordering::Relaxed));
+        assert!(store2.lock().unwrap().is_empty());
+
+        // 5. Complete local write followed by peer store failure -> invite stays consumed, persist error reported
+        let store3 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state3 = make_test_state_with_store(clock.clone(), store3, true);
+        let inv_pe = Arc::new(ActivePairSession::new_with_deadline(
+            "777888".into(),
+            50053,
+            "127.0.0.1".into(),
+            "loopback".into(),
+            base + Duration::from_secs(180),
+            1180,
+            "sec".into(),
+            1,
+        ));
+        *state3.session.lock().unwrap() = Some(inv_pe.clone());
+        let mut wr_pe = MockPairWriter::new();
+        wr_pe.max_per_write = 16; // multi-chunk partial try_write completing cleanly
+        wr_pe.would_block_count = 1;
+        let out_pe = authorize_and_commit_finish(
+            &state3,
+            &inv_pe,
+            &mut wr_pe,
+            1,
+            &dummy_fin,
+            dummy_peer("persist_err"),
+            Duration::from_secs(8),
+        )
+        .await;
+        assert!(matches!(
+            out_pe,
+            FinishCommitOutcome::CommittedWithPersistError(_)
+        ));
+        assert_eq!(inv_pe.paired_count.load(Ordering::Relaxed), 1);
+        assert!(!inv_pe.active.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn pairing_release_outgoing_join_revokes_host_at_publish_without_blocking_stop() {
+        let tmp =
+            std::env::temp_dir().join(format!("aeromesh_pair_join_rev_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        std::env::set_var("AEROMESH_DATA_DIR", &tmp);
+
+        let state = PairingState::default();
+        let _start_resp = post_pair_start(State(state.clone())).await.into_response();
+        assert!(state.session.lock().unwrap().is_some());
+
+        let rem_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rem_port = rem_listener.local_addr().unwrap().port();
+        let entered_net = Arc::new(tokio::sync::Notify::new());
+        let release_net = Arc::new(tokio::sync::Notify::new());
+        let en_c = entered_net.clone();
+        let rn_c = release_net.clone();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = rem_listener.accept().await.unwrap();
+            let (rd, mut wr) = sock.split();
+            let mut reader = BufReader::new(rd);
+            let hs = Spake2HostSession::new("Remote-Host", "sid-rem", "654321").unwrap();
+            write_json_line(
+                &mut wr,
+                &json!({
+                    "ok": true,
+                    "op": "PAIR_INIT",
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "session_id": "sid-rem",
+                    "host_id": "Remote-Host",
+                    "pB": hex::encode(hs.public_message_bytes()),
+                    "node_name": "Remote-Host",
+                    "worker_endpoint": "10.8.8.8:50052"
+                }),
+            )
+            .await
+            .unwrap();
+            let auth = read_bounded_json_line(&mut reader).await.unwrap();
+            en_c.notify_one();
+            rn_c.notified().await;
+            let payload = json!({"worker_secret": "z".repeat(64), "key_epoch": 3}).to_string();
+            let out = hs
+                .finish_and_seal(
+                    auth["joiner_id"].as_str().unwrap(),
+                    &hex::decode(auth["pA"].as_str().unwrap()).unwrap(),
+                    &hex::decode(auth["confirm_joiner"].as_str().unwrap()).unwrap(),
+                    payload.as_bytes(),
+                )
+                .unwrap();
+            write_json_line(
+                &mut wr,
+                &json!({
+                    "ok": true,
+                    "op": "PAIR_FINISH",
+                    "protocol": PAIR_PROTOCOL_V2,
+                    "version": PAIR_PROTOCOL_VERSION,
+                    "session_id": "sid-rem",
+                    "confirm_host": hex::encode(out.confirm_host),
+                    "nonce": hex::encode(out.nonce),
+                    "ciphertext": hex::encode(out.ciphertext)
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let st_c = state.clone();
+        let join_handle = tokio::spawn(async move {
+            post_pair_join(
+                State(st_c),
+                Json(PairJoinReq {
+                    invite_code: None,
+                    host: Some(format!("127.0.0.1:{}", rem_port)),
+                    pin: Some("654321".to_string()),
+                }),
+            )
+            .await
+            .into_response()
+        });
+
+        entered_net.notified().await;
+        // Stop must not block on paused network join
+        tokio::time::timeout(Duration::from_secs(1), post_pair_stop(State(state.clone())))
+            .await
+            .expect("post_pair_stop must not be blocked by remote join network exchange");
+        assert!(state.session.lock().unwrap().is_none());
+
+        // Start a fresh hosted invite and release join -> credential adoption revokes hosted invite
+        let _ = post_pair_start(State(state.clone())).await.into_response();
+        assert!(state.session.lock().unwrap().is_some());
+        release_net.notify_one();
+        let join_resp = join_handle.await.unwrap();
+        assert_eq!(join_resp.status(), StatusCode::OK);
+        assert!(state.session.lock().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
