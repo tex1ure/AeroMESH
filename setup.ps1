@@ -266,7 +266,7 @@ if ($script:Warnings.Count -gt 0) {
 }
 
 Write-Host "`nNext steps:" -ForegroundColor White
-Write-Host "  Launch native Desktop Studio:      .\target\release\AeroMesh-Desktop.exe" -ForegroundColor White
+Write-Host "  Launch Desktop Studio:             .\launch-app.bat" -ForegroundColor White
 Write-Host "  Launch interactive cluster script: .\start.ps1" -ForegroundColor White
 Write-Host "  Build Windows .exe installer:      .\installer\build-installer.ps1" -ForegroundColor White
 Write-Host "  Run the tests:                     cargo test --workspace" -ForegroundColor DarkGray

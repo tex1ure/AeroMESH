@@ -15,6 +15,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
   // --- STATE MANAGEMENT ---
   const STORAGE_KEY = 'aeromesh_conversations_v2';
   const MAX_CONCURRENT_CHATS = 2;
+  const STREAM_RENDER_INTERVAL_MS = 80;
   let conversations = [];
   let currentChatId = null;
 
@@ -834,10 +835,10 @@ window.getApiUrl = window.getApiUrl || function(path) {
   function saveConversations() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(conversations));
-      renderHistoryList();
     } catch (e) {
       console.error(e);
     }
+    renderHistoryList();
   }
 
   function getCurrentChat() {
@@ -1284,16 +1285,8 @@ window.getApiUrl = window.getApiUrl || function(path) {
     chat.messages.forEach((msg, idx) => {
       if (activeStreamInfo && idx === activeStreamInfo.assistantMessageIndex) {
         // Re-attach live assistant card for currently running stream
-        const liveCard = createLiveAssistantRow();
-        activeStreamInfo.liveCard = liveCard;
-        const stats = computeWireStats(activeStreamInfo.tokenCount);
-        liveCard.update(activeStreamInfo.accumulatedText, {
-          tokPerSec: activeStreamInfo.liveTps,
-          tokenCount: activeStreamInfo.tokenCount,
-          wireMB: stats.wireMB,
-          perTokenKB: stats.perTokenKB,
-          isDistributed: stats.isDistributed
-        });
+        activeStreamInfo.liveCard = createLiveAssistantRow();
+        renderStreamUpdate(activeStreamInfo);
       } else {
         appendMessageElement(msg.role, msg.content, msg.metrics, idx);
       }
@@ -1301,6 +1294,28 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     scrollToBottom();
   }
+
+  function renderStreamUpdate(stream) {
+    if (!stream.liveCard || stream.chatId !== currentChatId || stream.tokenCount === 0) return;
+    const elapsedSec = (performance.now() - stream.startTime) / 1000;
+    stream.liveCard.update(stream.accumulatedText, {
+      ...computeWireStats(stream.tokenCount),
+      tokPerSec: elapsedSec > 0 ? (stream.tokenCount / elapsedSec).toFixed(1) : '—'
+    });
+  }
+
+  function scheduleStreamRender(stream) {
+    if (stream.renderTimer !== null || !stream.liveCard || stream.chatId !== currentChatId) return;
+    // Paint the first chunk promptly, then coalesce incoming deltas between renders.
+    const delay = stream.tokenCount === 1 ? 0 : STREAM_RENDER_INTERVAL_MS;
+    stream.renderTimer = setTimeout(() => {
+      stream.renderTimer = null;
+      renderStreamUpdate(stream);
+    }, delay);
+  }
+
+  const REASONING_BADGE = '<i data-lucide="brain" style="width: 13px; height: 13px;"></i><span>Reasoning</span>';
+  const REASONING_BUSY_BADGE = '<span class="thinking-shimmer"></span><span>Reasoning...</span>';
 
   function parseThinkingBlocks(text) {
     if (!text) return { thinkText: null, answerText: '', isStillThinking: false };
@@ -1329,6 +1344,11 @@ window.getApiUrl = window.getApiUrl || function(path) {
     let thinkText = cleanText.substring(thinkStart + 7, thinkEnd).replace(/<think>/gi, '').trim();
     let answerText = cleanText.substring(thinkEnd + 8).replace(/<\/think>/gi, '').trim();
     return { thinkText: thinkText.length > 0 ? thinkText : null, answerText, isStillThinking: false };
+  }
+
+  function streamFailureTelemetry(metrics) {
+    const label = metrics.reason === 'Stopped' ? 'Stopped by user' : 'Stream failed';
+    return `<span><i data-lucide="alert-triangle" style="width: 11px; height: 11px;"></i> ${label}</span>`;
   }
 
   function appendMessageElement(role, rawContent, metrics = null, index = null) {
@@ -1365,11 +1385,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
         const badge = document.createElement('div');
         badge.className = 'thinking-badge';
-        if (isStillThinking) {
-          badge.innerHTML = '<span class="thinking-shimmer"></span><span>Reasoning Process...</span>';
-        } else {
-          badge.innerHTML = '<i data-lucide="brain" style="width: 13px; height: 13px;"></i><span>Reasoning Process</span>';
-        }
+        badge.innerHTML = REASONING_BADGE;
 
         const iconChevron = document.createElement('i');
         iconChevron.setAttribute('data-lucide', 'chevron-down');
@@ -1417,11 +1433,13 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
       const telemetryTag = document.createElement('div');
       telemetryTag.className = 'telemetry-tag';
-      if (metrics) {
+      if (metrics?.failed) {
+        telemetryTag.innerHTML = streamFailureTelemetry(metrics);
+      } else if (metrics) {
         if (metrics.isDistributed || (metrics.wireMB && parseFloat(metrics.wireMB) > 0)) {
           telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec || '—')} tok/s</span> • <span><i data-lucide="network" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.wireMB || '0.00')} MB Wire</span> • <span><i data-lucide="box" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.perTokenKB || 'not reported')}</span> • <span class="badge-direct-wireguard"><i data-lucide="shield-check" style="width: 12px; height: 12px;"></i> Direct WireGuard</span>`;
         } else {
-          telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec || '—')} tok/s</span> • <span>0.0 MB Wire (In-Process)</span>`;
+          telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec || '—')} tok/s</span> • <span>0 MB wire (Local mesh)</span>`;
         }
       } else {
         telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> Zero-Weight Mesh</span>`;
@@ -1462,7 +1480,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     const badge = document.createElement('div');
     badge.className = 'thinking-badge';
-    badge.innerHTML = '<span class="thinking-shimmer"></span><span>Reasoning Process...</span>';
+    badge.innerHTML = REASONING_BUSY_BADGE;
 
     const iconChevron = document.createElement('i');
     iconChevron.setAttribute('data-lucide', 'chevron-down');
@@ -1504,7 +1522,9 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     const telemetryTag = document.createElement('div');
     telemetryTag.className = 'telemetry-tag';
-    telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> Streaming activations...</span>`;
+    telemetryTag.innerHTML = '<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i></span>';
+    const telemetryText = document.createTextNode(' Streaming activations...');
+    telemetryTag.firstElementChild.appendChild(telemetryText);
 
     actions.appendChild(btnGroup);
     actions.appendChild(telemetryTag);
@@ -1516,65 +1536,50 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     if (window.lucide) lucide.createIcons();
 
+    let renderedAnswer = '';
+    let renderedThought = null;
+    let reasoningAnimated = true;
+    let copyText = '';
+    copyBtn.onclick = () => copyToClipboard(copyText, copyBtn);
+
+    function renderResponse(rawText, streaming) {
+      const { thinkText, answerText, isStillThinking } = parseThinkingBlocks(rawText);
+      if (thinkText !== renderedThought) {
+        accordion.style.display = thinkText ? 'block' : 'none';
+        thinkContent.textContent = thinkText || '';
+        renderedThought = thinkText;
+      }
+      const animateReasoning = streaming && isStillThinking;
+      if (thinkText && animateReasoning !== reasoningAnimated) {
+        badge.innerHTML = animateReasoning ? REASONING_BUSY_BADGE : REASONING_BADGE;
+        reasoningAnimated = animateReasoning;
+        if (streaming && !animateReasoning && window.lucide) lucide.createIcons();
+      }
+      if (answerText !== renderedAnswer) {
+        setMarkdown(markdownBody, answerText);
+        renderedAnswer = answerText;
+      }
+      return answerText;
+    }
+
     return {
       row,
-      card,
-      accordion,
-      badge,
-      thinkContent,
-      iconChevron,
-      markdownBody,
-      telemetryTag,
-      copyBtn,
-      update: function (rawText, liveStats = null) {
-        const { thinkText, answerText, isStillThinking } = parseThinkingBlocks(rawText);
-
-        if (thinkText) {
-          accordion.style.display = 'block';
-          thinkContent.textContent = thinkText;
-          if (isStillThinking) {
-            badge.innerHTML = '<span class="thinking-shimmer"></span><span>Reasoning Process...</span>';
-          } else {
-            badge.innerHTML = '<i data-lucide="brain" style="width: 13px; height: 13px;"></i><span>Reasoning Complete</span>';
-          }
-        } else {
-          accordion.style.display = 'none';
-        }
-
-        if (answerText) {
-          markdownBody.innerHTML = renderMarkdown(answerText);
-        } else if (!thinkText) {
-          markdownBody.innerHTML = renderMarkdown(rawText);
-        } else {
-          markdownBody.innerHTML = '';
-        }
-
-        if (liveStats) {
-          if (liveStats.isDistributed) {
-            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.tokPerSec)} tok/s</span> • <span><i data-lucide="network" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.wireMB || 'unknown')} MB wire</span> • <span><i data-lucide="box" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.perTokenKB)}</span>`;
-          } else {
-            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.tokPerSec)} tok/s</span> • <span>0 MB wire (in-process)</span>`;
-          }
-          if (window.lucide) lucide.createIcons();
-        }
-
-        copyBtn.onclick = () => copyToClipboard(answerText || rawText, copyBtn);
+      update(rawText, liveStats) {
+        copyText = renderResponse(rawText, true) || rawText;
+        const wire = liveStats.wireMB == null ? 'Wire usage unknown' : `${liveStats.wireMB} MB wire`;
+        telemetryText.data = liveStats.isDistributed
+          ? ` ${liveStats.tokPerSec} tok/s • ${wire} • ${liveStats.perTokenKB}`
+          : ` ${liveStats.tokPerSec} tok/s • 0 MB wire (Local mesh)`;
         scrollToBottom();
       },
-      finalize: function (rawText, metrics) {
-        const { thinkText, answerText } = parseThinkingBlocks(rawText);
-        const finalContent = answerText || (thinkText ? '' : rawText);
-
-        markdownBody.innerHTML = renderMarkdown(finalContent);
+      finalize(rawText, metrics) {
+        copyText = renderResponse(rawText, false);
         enhanceCodeBlocks(markdownBody);
         renderMath(markdownBody);
 
-        if (metrics && metrics.failed) {
-          // Terminal state for an aborted or failed generation: replace the
-          // live label so the card does not claim to still be streaming.
-          const label = metrics.reason === 'Stopped' ? 'Stopped by user' : 'Stream failed';
-          telemetryTag.innerHTML = `<span><i data-lucide="alert-triangle" style="width: 11px; height: 11px;"></i> ${escapeHtml(label)}</span>`;
-        } else if (metrics) {
+        if (metrics.failed) {
+          telemetryTag.innerHTML = streamFailureTelemetry(metrics);
+        } else {
           const perToken = escapeHtml(metrics.perTokenKB || 'not reported');
           const wire = metrics.wireMB === null || metrics.wireMB === undefined
             ? 'unknown'
@@ -1582,13 +1587,12 @@ window.getApiUrl = window.getApiUrl || function(path) {
           if (metrics.isDistributed) {
             telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec)} tok/s</span> • <span><i data-lucide="network" style="width: 11px; height: 11px;"></i> ${wire}</span> • <span><i data-lucide="box" style="width: 11px; height: 11px;"></i> ${perToken}</span>`;
           } else {
-            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec)} tok/s</span> • <span>0 MB wire (in-process)</span>`;
+            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec)} tok/s</span> • <span>0 MB wire (Local mesh)</span>`;
           }
         }
 
-        copyBtn.onclick = () => copyToClipboard(finalContent, copyBtn);
         if (window.lucide) lucide.createIcons();
-        scrollToBottom(true);
+        scrollToBottom();
       }
     };
   }
@@ -1669,21 +1673,21 @@ window.getApiUrl = window.getApiUrl || function(path) {
     }).catch(() => {});
   }
 
+  let scrollFrame = null;
+  let smoothScrollPending = false;
   function scrollToBottom(smooth = false) {
     if (!elements.chatViewport) return;
-    if (!smooth) {
-      elements.chatViewport.scrollTop = elements.chatViewport.scrollHeight;
-    }
-    requestAnimationFrame(() => {
-      if (!elements.chatViewport) return;
-      if (smooth) {
-        elements.chatViewport.scrollTo({
-          top: elements.chatViewport.scrollHeight,
-          behavior: 'smooth'
-        });
+    smoothScrollPending ||= smooth;
+    if (scrollFrame !== null) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = null;
+      const viewport = elements.chatViewport;
+      if (smoothScrollPending) {
+        viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'smooth' });
       } else {
-        elements.chatViewport.scrollTop = elements.chatViewport.scrollHeight;
+        viewport.scrollTop = viewport.scrollHeight;
       }
+      smoothScrollPending = false;
     });
   }
   window.scrollToBottom = scrollToBottom;
@@ -1791,7 +1795,6 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     if (chat.messages.length === 0) {
       chat.title = messageText.length > 28 ? messageText.substring(0, 28) + '...' : messageText;
-      saveConversations();
     }
 
     chat.messages.push({ role: 'user', content: messageText });
@@ -1849,16 +1852,13 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     const streamInfo = {
       chatId: targetChatId,
-      abortController: abortController,
-      reader: null,
-      assistantMessageIndex: assistantMessageIndex,
+      abortController,
+      assistantMessageIndex,
       startTime: performance.now(),
       tokenCount: 0,
       accumulatedText: '',
-      liveCard: liveCard,
-      messageText: messageText,
-      liveTps: '—',
-      isDistributed: false
+      liveCard,
+      renderTimer: null
     };
 
     const prevClusterState = clusterState;
@@ -1882,7 +1882,9 @@ window.getApiUrl = window.getApiUrl || function(path) {
       '</s>'
     ];
 
-    let streamHadError = false;
+    const stopOverlap = Math.max(...STOP_SEQUENCES.map(tag => tag.length)) - 1;
+    let reader;
+    let metrics;
     try {
       const response = await fetch(getApiUrl('/api/chat/stream'), {
         method: 'POST',
@@ -1895,24 +1897,21 @@ window.getApiUrl = window.getApiUrl || function(path) {
         throw new Error(`Server returned HTTP ${response.status}`);
       }
 
-      const reader = response.body.getReader();
-      streamInfo.reader = reader;
+      reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
       let streamHalted = false;
 
       while (!streamHalted) {
         const { value, done } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
+        buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop();
 
         for (const line of lines) {
           const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const dataStr = trimmed.substring(6).trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const dataStr = trimmed.substring(5).trim();
 
           if (dataStr === '[DONE]') {
             streamHalted = true;
@@ -1920,9 +1919,11 @@ window.getApiUrl = window.getApiUrl || function(path) {
           }
 
           let delta = '';
+          let finished = false;
           try {
-            const dataJson = JSON.parse(dataStr);
-            delta = dataJson.choices?.[0]?.delta?.content || '';
+            const choice = JSON.parse(dataStr).choices?.[0];
+            delta = choice?.delta?.content || '';
+            finished = Boolean(choice?.finish_reason);
           } catch (e) {
             if (dataStr && !dataStr.startsWith('{')) {
               delta = dataStr;
@@ -1930,12 +1931,13 @@ window.getApiUrl = window.getApiUrl || function(path) {
           }
 
           if (delta) {
+            const stopSearchStart = Math.max(0, streamInfo.accumulatedText.length - stopOverlap);
             streamInfo.accumulatedText += delta;
 
             // Immediately truncate and stop if special stop sequences appear
             let hitStopTag = false;
             for (const stopTag of STOP_SEQUENCES) {
-              const tagIdx = streamInfo.accumulatedText.indexOf(stopTag);
+              const tagIdx = streamInfo.accumulatedText.indexOf(stopTag, stopSearchStart);
               if (tagIdx !== -1) {
                 streamInfo.accumulatedText = streamInfo.accumulatedText.substring(0, tagIdx);
                 hitStopTag = true;
@@ -1947,87 +1949,64 @@ window.getApiUrl = window.getApiUrl || function(path) {
             // sampled token, so counting deltas is a faithful token count.
             streamInfo.tokenCount++;
             chat.messages[assistantMessageIndex].content = streamInfo.accumulatedText;
-
-            const elapsedSec = (performance.now() - streamInfo.startTime) / 1000;
-            streamInfo.liveTps = elapsedSec > 0 ? (streamInfo.tokenCount / elapsedSec).toFixed(1) : '—';
-            streamInfo.liveStats = computeWireStats(streamInfo.tokenCount);
-
-            // Live update DOM only if user is actively viewing THIS chat
-            if (streamInfo.liveCard && currentChatId === targetChatId) {
-              streamInfo.liveCard.update(streamInfo.accumulatedText, {
-                tokPerSec: streamInfo.liveTps,
-                tokenCount: streamInfo.tokenCount,
-                wireMB: streamInfo.liveStats.wireMB,
-                perTokenKB: streamInfo.liveStats.perTokenKB,
-                isDistributed: streamInfo.liveStats.isDistributed
-              });
-            }
+            scheduleStreamRender(streamInfo);
 
             if (hitStopTag) {
               streamHalted = true;
-              try {
-                reader.cancel();
-                abortController.abort();
-                fetch(getApiUrl('/api/chat/abort'), { method: 'POST' }).catch(() => {});
-              } catch (_) {}
+              fetch(getApiUrl('/api/chat/abort'), { method: 'POST' }).catch(() => {});
               break;
             }
           }
+          if (finished) {
+            streamHalted = true;
+            break;
+          }
         }
+        if (done) break;
       }
+      abortController.signal.throwIfAborted();
 
       const durationSec = (performance.now() - streamInfo.startTime) / 1000;
-      const finalStats = computeWireStats(streamInfo.tokenCount);
-
-      const metrics = {
+      metrics = {
+        ...computeWireStats(streamInfo.tokenCount),
         tokPerSec: durationSec > 0 ? (streamInfo.tokenCount / durationSec).toFixed(1) : '—',
         durationSec: durationSec.toFixed(2),
-        tokens: streamInfo.tokenCount,
-        wireMB: finalStats.wireMB,
-        perTokenKB: finalStats.perTokenKB,
-        isDistributed: finalStats.isDistributed,
-        transport: finalStats.transport
+        tokens: streamInfo.tokenCount
       };
-
-      chat.messages[assistantMessageIndex].metrics = metrics;
-      if (streamInfo.liveCard && currentChatId === targetChatId) {
-        streamInfo.liveCard.finalize(streamInfo.accumulatedText, metrics);
-      }
-      saveConversations();
     } catch (err) {
-      if (err.name === 'AbortError') {
+      const stopped = err.name === 'AbortError';
+      metrics = { failed: true, reason: stopped ? 'Stopped' : 'Failed' };
+      if (stopped) {
         console.log(`Generation for ${targetChatId} aborted by user.`);
         streamInfo.accumulatedText += '\n\n*(Generation stopped by user)*';
       } else {
-        streamHadError = true;
         console.error(`Stream error for ${targetChatId}:`, err);
         streamInfo.accumulatedText += `\n\n❌ **Communication Error**: ${err.message}`;
       }
-      chat.messages[assistantMessageIndex].content = streamInfo.accumulatedText;
-      if (streamInfo.liveCard && currentChatId === targetChatId) {
-        // Pass an explicit failure marker so the card does not keep showing the
-        // live "streaming activations" label forever after an error.
-        streamInfo.liveCard.finalize(streamInfo.accumulatedText, {
-          failed: true,
-          reason: err.name === 'AbortError' ? 'Stopped' : 'Failed'
-        });
-      }
-      saveConversations();
     } finally {
-      activeStreams.delete(targetChatId);
-      if (currentChatId === targetChatId) {
-        updateSendButtonState(false);
+      clearTimeout(streamInfo.renderTimer);
+      if (reader) reader.cancel().catch(() => {});
+
+      const message = chat.messages[assistantMessageIndex];
+      message.content = streamInfo.accumulatedText;
+      message.metrics = metrics;
+      if (activeStreams.get(targetChatId) === streamInfo) {
+        activeStreams.delete(targetChatId);
+        if (currentChatId === targetChatId) updateSendButtonState(false);
       }
-      renderHistoryList();
       clearKvOnSend = false;
       elements.pillClearKv.classList.remove('active');
       if (activeStreams.size === 0) {
-        if (streamHadError) {
+        if (metrics.reason === 'Failed') {
           fetchClusterStatus();
         } else if (clusterState === 'online_generating') {
           setClusterState('online_idle');
         }
       }
+      if (currentChatId === targetChatId && streamInfo.liveCard?.row.isConnected) {
+        streamInfo.liveCard.finalize(streamInfo.accumulatedText, metrics);
+      }
+      saveConversations();
     }
   }
 

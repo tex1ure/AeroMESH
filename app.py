@@ -1516,13 +1516,17 @@ class NodeRuntimeManager:
         data_dir = get_data_dir()
         os.makedirs(data_dir, exist_ok=True)
         exe_name = "aeromesh.exe" if sys.platform == "win32" else "aeromesh"
+        release_engine = os.path.join(install_dir, "target", "release", exe_name)
         engine_candidates = [
             os.path.join(install_dir, exe_name),
             os.path.join(install_dir, "bin", exe_name),
-            os.path.join(install_dir, "target", "release", exe_name),
-            os.path.join(install_dir, "target", "debug", exe_name),
         ]
-        engine_exe = next((c for c in engine_candidates if os.path.exists(c)), exe_name)
+        if os.path.isfile(os.path.join(install_dir, "Cargo.toml")):
+            engine_candidates.insert(0, release_engine)
+        else:
+            engine_candidates.append(release_engine)
+        engine_candidates.append(os.path.join(install_dir, "target", "debug", exe_name))
+        engine_exe = next((c for c in engine_candidates if os.path.isfile(c)), exe_name)
 
         supervisor_token = secrets.token_hex(32)
         control_bind = None

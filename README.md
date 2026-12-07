@@ -159,7 +159,7 @@ Download and run `AeroMesh-Setup-x64.exe` from Releases (or build it locally wit
 
 ### Option 2: Build from Source (Windows 10/11 x64)
 
-Prerequisites: **Rust 1.78+**, **Git**, and optionally **Python 3.11+** (only needed for the `app.py` dev server) and **Tailscale** (for remote/NAT traversal).
+Prerequisites: **Rust 1.78+**, **Git**, **Python 3.11+** for the source Desktop Studio gateway, and optionally **Tailscale** for remote/NAT traversal.
 
 ```powershell
 git clone https://github.com/tex1ure/AeroMESH.git

@@ -1513,6 +1513,35 @@ fn spawn_desktop_window(data_dir: &Path, url: &str) -> Option<Child> {
     None
 }
 
+fn run_checkout_gateway(install_dir: &Path, data_dir: &Path) -> anyhow::Result<bool> {
+    let python = install_dir.join(".venv").join("Scripts").join("python.exe");
+    let launcher = install_dir.join("scripts").join("launch-desktop.py");
+    if !install_dir.join("Cargo.toml").is_file() || !python.is_file() || !launcher.is_file() {
+        return Ok(false);
+    }
+
+    let log_dir = data_dir.join("logs");
+    fs::create_dir_all(&log_dir)?;
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("desktop-gateway.log"))?;
+    let status = Command::new(python)
+        .arg(launcher)
+        .current_dir(install_dir)
+        .env("AEROMESH_DATA_DIR", data_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .status()?;
+
+    anyhow::ensure!(
+        status.success(),
+        "Source desktop gateway exited with {status}"
+    );
+    Ok(true)
+}
+
 const OPERATOR_TOKEN_HEADER: &str = "x-aeromesh-operator-token";
 
 fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
@@ -2120,6 +2149,9 @@ async fn main() -> anyhow::Result<()> {
         ),
     );
 
+    if run_checkout_gateway(&install_dir, &data_dir)? {
+        return Ok(());
+    }
     let (api_key, _) = ensure_env_secrets();
     let operator_token = generate_csprng_hex(32);
 
