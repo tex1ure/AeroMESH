@@ -8,6 +8,8 @@ import asyncio
 import json
 import os
 import re
+import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1963,3 +1965,436 @@ def test_pairing_release_outgoing_join_revokes_host_at_publish_without_blocking_
             await srv.wait_closed()
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# API key rotation: managed-coordinator ownership and activation proof
+# ---------------------------------------------------------------------------
+OLD_ROTATION_KEY = "sk-old-rotation-key-not-secret"
+
+
+class FakeRotationCoordinator:
+    """In-process stand-in for the coordinator's protected model-list route."""
+
+    def __init__(self, accepted_keys):
+        self.accepted_keys = set(accepted_keys)
+        self.models = {
+            "object": "list",
+            "data": [{"id": "TestModel-Q4_K_M.gguf", "object": "model", "is_active": True}],
+        }
+        self.requests = []
+
+    def client(self, base_url):
+        return _FakeRotationClient(self, base_url)
+
+
+class _FakeRotationClient:
+    def __init__(self, coordinator, base_url):
+        self.coordinator = coordinator
+        self.base_url = base_url
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def get(self, url, headers=None, timeout=None):
+        headers = dict(headers or {})
+        self.coordinator.requests.append((self.base_url, url, headers))
+        if url == "/health":
+            return MockResponse(200, {"status": "ok"})
+        token = headers.get("Authorization", "")
+        key = token[len("Bearer "):] if token.startswith("Bearer ") else ""
+        if key in self.coordinator.accepted_keys:
+            return MockResponse(200, self.coordinator.models)
+        return MockResponse(
+            401,
+            {
+                "error": {
+                    "message": "Invalid API key provided in Bearer token",
+                    "type": "authentication_error",
+                    "code": "invalid_api_key",
+                }
+            },
+        )
+
+
+class FakeSupervisor:
+    """Fake ProcessSupervisor used by the rotation transaction."""
+
+    def __init__(
+        self,
+        *,
+        role="coordinator",
+        listener_addr="127.0.0.1:8080",
+        running=True,
+        launch_age=0.0,
+        stop_ok=True,
+        start_ok=True,
+        start_listener="127.0.0.1:8080",
+        wait_result=None,
+        on_start=None,
+    ):
+        self.lock = threading.RLock()
+        self.role = role
+        self.listener_addr = listener_addr
+        self.running = running
+        self.process = object() if running else None
+        self.original_process = self.process
+        self.launch_started_at = time.monotonic() - launch_age if running else None
+        self.launch_args = {
+            "role": role,
+            "model": "TestModel-Q4_K_M.gguf",
+            "peers": "100.64.55.12:50052",
+            "layers": "0:10",
+            "n_ctx": 8192,
+            "ngl": -1,
+            "bind": "127.0.0.1",
+        }
+        self.model = "TestModel-Q4_K_M.gguf"
+        self.peers = self.launch_args["peers"]
+        self.layers = self.launch_args["layers"]
+        self.n_ctx = self.launch_args["n_ctx"]
+        self.ngl = self.launch_args["ngl"]
+        self.bind = self.launch_args["bind"]
+        self.stop_ok = stop_ok
+        self.start_ok = start_ok
+        self.start_listener = start_listener
+        self.wait_result = wait_result
+        self.on_start = on_start
+        self.stop_calls = []
+        self.start_calls = []
+
+    def is_running(self):
+        return self.running
+
+    def supervisor_snapshot(self):
+        return {
+            "running": self.running,
+            "process": self.process,
+            "role": self.role,
+            "model": self.model,
+            "peers": self.peers,
+            "layers": self.layers,
+            "n_ctx": self.n_ctx,
+            "ngl": self.ngl,
+            "bind": self.bind,
+            "listener_addr": self.listener_addr,
+            "launch_started_at": self.launch_started_at,
+            "launch_args": dict(self.launch_args),
+        }
+
+    def stop_exact(self, proc):
+        self.stop_calls.append(proc)
+        if not self.stop_ok or proc is None or proc is not self.process:
+            return False
+        self.process = None
+        self.running = False
+        self.listener_addr = None
+        self.launch_started_at = None
+        return True
+
+    def start(self, role, model, peers, layers="", n_ctx=None, ngl=None, bind=None):
+        self.start_calls.append({
+            "role": role,
+            "model": model,
+            "peers": peers,
+            "layers": layers,
+            "n_ctx": n_ctx,
+            "ngl": ngl,
+            "bind": bind,
+        })
+        if not self.start_ok:
+            return {"status": "error", "message": "fake start failure"}
+        self.process = object()
+        self.running = True
+        self.role = role
+        self.model = model
+        self.listener_addr = None
+        self.launch_started_at = time.monotonic()
+        if self.on_start:
+            self.on_start()
+        self.listener_addr = self.start_listener
+        self.launch_started_at = time.monotonic()
+        return {"status": "ok"}
+
+    async def wait_listener_ready(self, proc, timeout):
+        return self.wait_result if self.wait_result is not None else self.start_listener
+
+    def is_current_child(self, proc):
+        return proc is not None and proc is self.process and self.running
+
+
+def _install_rotation_harness(monkeypatch, tmp_path, supervisor, accepted_keys=(OLD_ROTATION_KEY,)):
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(exist_ok=True)
+    (models_dir / "TestModel-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 16)
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
+    monkeypatch.setattr(gateway_app, "get_primary_models_dir", lambda: str(models_dir))
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app, "get_local_wifi_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(gateway_app, "get_tailscale_ip", lambda: "Not Connected")
+    monkeypatch.setenv("AEROMESH_API_KEY", OLD_ROTATION_KEY)
+    monkeypatch.setattr(gateway_app, "node_manager", supervisor)
+
+    coordinator = FakeRotationCoordinator(accepted_keys)
+    monkeypatch.setattr(gateway_app, "_direct_loopback_client", coordinator.client)
+    _patch_backend(monkeypatch)
+
+    async def _noop_reset():
+        return None
+
+    monkeypatch.setattr(gateway_app, "reset_backend_client", _noop_reset)
+
+    env_path = tmp_path / ".env"
+    env_path.write_text(f"AEROMESH_API_KEY={OLD_ROTATION_KEY}\n", encoding="utf-8")
+    return coordinator, env_path
+
+
+def _assert_credentials_untouched(env_path, supervisor, old_content):
+    assert env_path.read_text(encoding="utf-8") == old_content
+    assert os.environ["AEROMESH_API_KEY"] == OLD_ROTATION_KEY
+    assert supervisor.stop_calls == []
+    assert supervisor.start_calls == []
+
+
+@pytest.mark.parametrize(
+    "supervisor_kwargs,backend_url,expected_status",
+    [
+        ({"role": "coordinator", "listener_addr": "127.0.0.1:8080"}, "http://192.168.1.50:8080", "external_rotation_required"),
+        ({"role": "coordinator", "running": False, "listener_addr": None}, None, "external_rotation_required"),
+        ({"role": "worker", "listener_addr": "127.0.0.1:8080"}, None, "external_rotation_required"),
+        ({"role": "coordinator", "listener_addr": None, "launch_age": 600.0}, None, "external_rotation_required"),
+        ({"role": "coordinator", "listener_addr": None, "launch_age": 0.0}, None, "coordinator_not_ready"),
+    ],
+)
+def test_api_key_rotation_refuses_unowned_or_unverified_backend(
+    client, monkeypatch, tmp_path, supervisor_kwargs, backend_url, expected_status
+):
+    supervisor = FakeSupervisor(**supervisor_kwargs)
+    _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+    if backend_url:
+        monkeypatch.setattr(gateway_app, "AEROMESH_BACKEND_URL", backend_url)
+    before = (tmp_path / ".env").read_text(encoding="utf-8")
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 409
+    data = response.json()
+    assert data["rotation_status"] == expected_status
+    assert data["rotated"] is False
+    assert data["restarted"] is False
+    assert data["key_saved"] is False
+    assert OLD_ROTATION_KEY not in response.text
+    _assert_credentials_untouched(tmp_path / ".env", supervisor, before)
+
+
+def test_api_key_rotation_completes_only_after_new_accepted_and_old_rejected(
+    client, monkeypatch, tmp_path
+):
+    supervisor = FakeSupervisor()
+    coordinator, env_path = _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+    supervisor.on_start = lambda: setattr(
+        coordinator, "accepted_keys", {os.environ["AEROMESH_API_KEY"]}
+    )
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["rotation_status"] == "completed"
+    assert data["rotated"] is True
+    assert data["restarted"] is True
+    assert data["key_saved"] is True
+    assert data["previous_key_rejected"] is True
+    new_key = os.environ["AEROMESH_API_KEY"]
+    assert new_key.startswith("sk-aeromesh-")
+    assert f"AEROMESH_API_KEY={new_key}" in env_path.read_text(encoding="utf-8")
+    assert OLD_ROTATION_KEY not in response.text
+    assert len(supervisor.stop_calls) == 1
+    assert supervisor.stop_calls[0] is supervisor.original_process
+    assert len(supervisor.start_calls) == 1
+    start_call = supervisor.start_calls[0]
+    assert start_call["role"] == "coordinator"
+    assert start_call["model"] == "TestModel-Q4_K_M.gguf"
+    assert start_call["peers"] == "100.64.55.12:50052"
+    assert start_call["layers"] == "0:10"
+    assert start_call["n_ctx"] == 8192
+    assert start_call["ngl"] == -1
+    assert start_call["bind"] == "127.0.0.1"
+    probes = [r for r in coordinator.requests if r[1] == "/v1/models"]
+    assert probes and all(r[2].get("Authorization", "").startswith("Bearer ") for r in probes)
+    assert any(r[2]["Authorization"] == f"Bearer {new_key}" for r in probes)
+    assert any(r[2]["Authorization"] == f"Bearer {OLD_ROTATION_KEY}" for r in probes)
+
+
+def test_api_key_rotation_pending_when_replacement_still_accepts_previous_key(
+    client, monkeypatch, tmp_path
+):
+    supervisor = FakeSupervisor()
+    coordinator, env_path = _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+    # The replacement keeps accepting both credentials: explicit previous-key acceptance.
+    supervisor.on_start = lambda: coordinator.accepted_keys.add(os.environ["AEROMESH_API_KEY"])
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 503
+    data = response.json()
+    assert data["rotation_status"] == "activation_pending"
+    assert data["rotated"] is False
+    assert data["restarted"] is False
+    assert data["key_saved"] is True
+    assert data["replacement_stopped"] is True
+    assert data["previous_key_rejected"] is False
+    assert OLD_ROTATION_KEY not in response.text
+    assert f"AEROMESH_API_KEY={os.environ['AEROMESH_API_KEY']}" in env_path.read_text(encoding="utf-8")
+    # Original child + replacement both confirmed stopped.
+    assert len(supervisor.stop_calls) == 2
+
+
+def test_api_key_rotation_pending_on_ambiguous_authentication(
+    client, monkeypatch, tmp_path
+):
+    supervisor = FakeSupervisor()
+    coordinator, env_path = _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+    # Neither key is accepted: the new key is not proven and the old one is not an explicit 200.
+    supervisor.on_start = lambda: coordinator.accepted_keys.clear()
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 503
+    data = response.json()
+    assert data["rotation_status"] == "activation_pending"
+    assert data["key_saved"] is True
+    assert data["replacement_stopped"] is False
+    assert data["previous_key_rejected"] is False
+    assert OLD_ROTATION_KEY not in response.text
+    new_key = os.environ["AEROMESH_API_KEY"]
+    assert new_key.startswith("sk-aeromesh-")
+    assert f"AEROMESH_API_KEY={new_key}" in env_path.read_text(encoding="utf-8")
+    assert len(supervisor.stop_calls) == 1
+
+
+def test_api_key_rotation_pending_when_replacement_never_becomes_ready(
+    client, monkeypatch, tmp_path
+):
+    supervisor = FakeSupervisor(wait_result="", start_listener="127.0.0.1:8080")
+    coordinator, env_path = _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 503
+    data = response.json()
+    assert data["rotation_status"] == "activation_pending"
+    assert data["key_saved"] is True
+    assert data["rotated"] is False
+    new_key = os.environ["AEROMESH_API_KEY"]
+    assert new_key.startswith("sk-aeromesh-")
+    assert f"AEROMESH_API_KEY={new_key}" in env_path.read_text(encoding="utf-8")
+
+
+def test_api_key_rotation_fails_without_saving_when_original_child_will_not_exit(
+    client, monkeypatch, tmp_path
+):
+    supervisor = FakeSupervisor(stop_ok=False)
+    coordinator, env_path = _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+    before = env_path.read_text(encoding="utf-8")
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 500
+    data = response.json()
+    assert data["rotation_status"] == "failed"
+    assert data["key_saved"] is False
+    assert OLD_ROTATION_KEY not in response.text
+    assert len(supervisor.stop_calls) == 1
+    assert supervisor.start_calls == []
+    assert env_path.read_text(encoding="utf-8") == before
+    assert os.environ["AEROMESH_API_KEY"] == OLD_ROTATION_KEY
+
+
+def test_api_key_rotation_fails_without_spawning_when_save_fails(
+    client, monkeypatch, tmp_path
+):
+    supervisor = FakeSupervisor()
+    _install_rotation_harness(monkeypatch, tmp_path, supervisor)
+    before = (tmp_path / ".env").read_text(encoding="utf-8")
+
+    def _fail_upsert(key, value):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(gateway_app, "_upsert_env_var", _fail_upsert)
+
+    response = client.post("/api/server/api-key/rotate")
+
+    assert response.status_code == 500
+    data = response.json()
+    assert data["rotation_status"] == "failed"
+    assert data["key_saved"] is False
+    assert OLD_ROTATION_KEY not in response.text
+    assert len(supervisor.stop_calls) == 1
+    assert supervisor.start_calls == []
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == before
+    assert os.environ["AEROMESH_API_KEY"] == OLD_ROTATION_KEY
+
+
+class _FakeStdout:
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def readline(self):
+        return self._lines.pop(0) if self._lines else ""
+
+    def close(self):
+        pass
+
+
+def test_api_key_rotation_listener_marker_binds_to_current_child_only(
+    monkeypatch, tmp_path
+):
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    (models_dir / "TestModel-Q4_K_M.gguf").write_bytes(b"GGUF" + b"\x00" * 16)
+    monkeypatch.setattr(gateway_app, "get_models_dirs", lambda: [str(models_dir)])
+    monkeypatch.setattr(gateway_app, "get_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(gateway_app.subprocess, "run", lambda *a, **k: None)
+
+    spawned = []
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            self.pid = 9000 + len(spawned)
+            self.stdout = _FakeStdout(["AEROMESH_LISTENER_READY addr=127.0.0.1:8080\n"])
+            self._stopped = False
+            spawned.append(self)
+
+        def poll(self):
+            return 0 if self._stopped else None
+
+        def kill(self):
+            self._stopped = True
+
+        def wait(self, timeout=None):
+            self._stopped = True
+            return 0
+
+    monkeypatch.setattr(gateway_app.subprocess, "Popen", FakeProc)
+
+    manager = gateway_app.NodeRuntimeManager()
+    manager.start("coordinator", "TestModel-Q4_K_M.gguf", "", n_ctx=4096, ngl=0, bind="127.0.0.1")
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and manager.supervisor_snapshot()["listener_addr"] is None:
+        time.sleep(0.01)
+    assert manager.supervisor_snapshot()["listener_addr"] == "127.0.0.1:8080"
+    first_proc = manager.supervisor_snapshot()["process"]
+
+    # A new launch must clear readiness and ignore markers from the replaced child.
+    manager.start("coordinator", "TestModel-Q4_K_M.gguf", "", n_ctx=4096, ngl=0, bind="127.0.0.1")
+    assert manager.listener_addr is None
+    manager._record_listener_ready(first_proc, "127.0.0.1:9999")
+    assert manager.listener_addr is None
+
+    assert manager.stop() is True
+    assert manager.listener_addr is None

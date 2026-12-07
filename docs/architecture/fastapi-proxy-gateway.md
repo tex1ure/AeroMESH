@@ -53,6 +53,7 @@ flowchart TB
 | `AEROMESH_API_KEY` | `""` | — | Injected as `Authorization: Bearer` toward `:8080`. |
 | `AEROMESH_GATEWAY_API_KEY` | `""` | — | Required for non-loopback clients when bound beyond `127.0.0.1`. |
 | `AEROMESH_MAX_REQUEST_BYTES` | `8388608` (8 MB) | — | JSON proxy body limit. |
+| `AEROMESH_NODE_START_DEADLINE` | `180` | — | Seconds a managed coordinator may take to bind and prove readiness during API key rotation. |
 
 If `AEROMESH_UI_HOST` is set outside loopback, non-loopback requests fail closed with `401` unless `AEROMESH_GATEWAY_API_KEY` matches.
 
@@ -72,6 +73,7 @@ If `AEROMESH_UI_HOST` is set outside loopback, non-loopback requests fail closed
 | `GET/POST` | `/api/cluster/pair/*` | Local (`:50053`) | One-Click Cluster Pairing (status, start, stop, discover, join, rotate, remove) |
 | `GET/POST` | `/api/models/*` | Local | Model Hub (library, custom folders, import-path, browse, upload, delete, HF search/files/download) |
 | `GET/POST` | `/api/node/*` | Local | Local node state, start, and stop |
+| `POST` | `/api/server/api-key/rotate` | Managed `:8080` child | Verified `AEROMESH_API_KEY` rotation (refuses externally managed backends) |
 | `POST` | `/v1/chat/completions`, `/api/chat`, `/api/chat/stream` | `/v1/chat/completions` | Chat completions and unbuffered SSE token streaming |
 | `POST` | `/api/chat/abort` | `/api/chat/abort` | Cancels active generation |
 | `POST` | `/v1/images/generations`, `/api/image/stream` | Local | Mesh-conditioned DiT / Stable Diffusion pipeline |
@@ -88,7 +90,25 @@ If `AEROMESH_UI_HOST` is set outside loopback, non-loopback requests fail closed
 
 ---
 
-## 6. Automated Tests
+## 6. API Key Rotation Semantics
+
+`POST /api/server/api-key/rotate` never assumes ownership of `:8080`. Before generating a key it classifies the configured backend from `AEROMESH_BACKEND_URL`:
+
+| Backend ownership | Behavior |
+|:---|:---|
+| Live managed `coordinator`/`all` child whose bound listener (loopback or wildcard IPv4) matches the direct loopback port | Managed rotation is allowed |
+| Managed child that has not yet bound/answered with the current key | `coordinator_not_ready` (HTTP `409`), no mutation |
+| Remote URL, reverse proxy, non-loopback host, separately launched coordinator, worker-only child, or unrecognized listener | `external_rotation_required` (HTTP `409`), no mutation |
+
+Supervised engine children print a non-secret `AEROMESH_LISTENER_READY addr=<bound>` marker after the API listener binds. The gateway only accepts that marker from the exact current `Popen` child, clears it on stop and on every new launch, and discards reports from replaced or exited children. Older engines that do not emit the marker are treated conservatively as external.
+
+A managed rotation is a supervised transaction: confirm the current key with an authenticated model-list read, snapshot the active model and launch settings, stop the original child and require confirmed exit, persist the new key atomically to `.env`, launch a replacement, then verify with two explicit-bearer `GET /v1/models` calls over the direct loopback origin (proxy environment disabled, redirects disabled). `completed` requires HTTP `200` with the new key **and** HTTP `401`/`invalid_api_key` with the previous key. The restart is a brief maintenance window; if verification is inconclusive the key stays saved and the API reports `activation_pending` (HTTP `503`).
+
+For an externally managed coordinator, edit the gateway's `.env` to update its configuration and reload the gateway. The coordinator itself only reloads a new key through its own supervisor; verify external activation through the normal protected API with the operator's approved procedure.
+
+---
+
+## 7. Automated Tests
 
 Validated by 27 parametrized pytest cases in [tests/test_fastapi_gateway.py](../../tests/test_fastapi_gateway.py):
 

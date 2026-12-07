@@ -592,6 +592,14 @@ impl PipelineHttpServer {
         info!(addr = %addr, "🌐 AeroMesh OpenAI-Compatible SSE API Server Listening");
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        // Supervisor-owned launches announce the *bound* listener (which may differ
+        // from the requested address, e.g. a wildcard bind) so the gateway can prove
+        // this exact child owns the configured backend port before rotating its key.
+        // The marker carries no credential material.
+        if !self.state.supervisor_control_token.trim().is_empty() {
+            let bound_addr = listener.local_addr()?;
+            println!("AEROMESH_LISTENER_READY addr={bound_addr}");
+        }
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),

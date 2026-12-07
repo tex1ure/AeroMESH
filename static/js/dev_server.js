@@ -303,11 +303,39 @@
         method: 'POST',
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      const rotationStatus = data.rotation_status || '';
+
+      if (rotationStatus === 'completed') {
+        state.keyRevealed = true;
+        renderConfig(data);
+        showFeedback('Rotated AEROMESH_API_KEY. The managed coordinator accepted the new key and rejected the previous one. Update IDE clients with the new key.', 'ok');
+        return;
+      }
+
+      if (rotationStatus === 'activation_pending') {
+        state.keyRevealed = true;
+        renderConfig(data);
+        const stoppedNote = data.replacement_stopped
+          ? ' The replacement coordinator still accepted the previous key and was stopped.'
+          : '';
+        showFeedback(`${data.message || 'The new key was saved but activation is not verified.'}${stoppedNote} Restart the managed node or run supervised recovery before clients use the new key.`, 'error');
+        return;
+      }
+
+      if (rotationStatus === 'external_rotation_required') {
+        showFeedback(data.message || 'This coordinator is managed outside the gateway. Rotate AEROMESH_API_KEY in the coordinator supervisor, then update the gateway .env and reload the gateway.', 'error');
+        return;
+      }
+
+      if (rotationStatus === 'coordinator_not_ready') {
+        showFeedback(data.message || 'The managed coordinator is not ready. Wait for it to finish starting, then retry.', 'error');
+        return;
+      }
+
+      if (!resp.ok) throw new Error(data.message || data.detail || `HTTP ${resp.status}`);
       state.keyRevealed = true;
       renderConfig(data);
-      const restartNote = data.restarted ? ' Active coordinator restarted with the new key.' : '';
-      showFeedback(`Rotated AEROMESH_API_KEY and saved to .env.${restartNote} Update IDE clients with the new key.`, 'ok');
+      showFeedback('Rotated AEROMESH_API_KEY and saved to .env. Update IDE clients with the new key.', 'ok');
     } catch (err) {
       showFeedback(`Failed to rotate API key: ${err.message}`, 'error');
     } finally {

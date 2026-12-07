@@ -214,6 +214,18 @@ GATEWAY_API_KEY = os.getenv("AEROMESH_GATEWAY_API_KEY", "")
 OPERATOR_TOKEN = os.getenv("AEROMESH_OPERATOR_TOKEN", "").strip() or secrets.token_hex(32)
 OPERATOR_TOKEN_HEADER = "x-aeromesh-operator-token"
 
+# Supervised engine children announce the bound API listener on stdout with this
+# marker once the socket is actually accepting connections. Keep in sync with
+# `PipelineHttpServer::run` in crates/aeromesh-engine/src/server.rs.
+LISTENER_READY_MARKER = "AEROMESH_LISTENER_READY"
+
+# Bound for how long a managed coordinator may take to bind and begin serving
+# before a key rotation treats it as not ready / unverified.
+try:
+    NODE_START_DEADLINE_SECONDS = float(os.getenv("AEROMESH_NODE_START_DEADLINE", "180"))
+except ValueError:
+    NODE_START_DEADLINE_SECONDS = 180.0
+
 # Requests larger than this are rejected rather than buffered. The gateway
 # historically read whole bodies into memory with no cap, which is a trivial
 # memory-exhaustion vector on an interface that may be reachable from a LAN.
@@ -1314,6 +1326,8 @@ class NodeRuntimeManager:
         self.supervisor_token: Optional[str] = None
         self.key_epoch: int = int(os.environ.get("AEROMESH_KEY_EPOCH", "1") or "1")
         self.last_launch_args: Optional[dict] = None
+        self.listener_addr: Optional[str] = None
+        self.launch_started_at: Optional[float] = None
         self.logs = ["[AeroMesh Studio] Ready. Click a Role Card above to start Coordinator, Worker, or Full Local Mesh."]
 
     def push_log(self, line: str):
@@ -1330,39 +1344,113 @@ class NodeRuntimeManager:
             if poll is not None:
                 self.role = "idle"
                 self.process = None
+                self.listener_addr = None
+                self.launch_started_at = None
                 return False
             return True
+
+    def is_current_child(self, proc) -> bool:
+        """True only while `proc` is the supervised child and has not exited."""
+        with self.lock:
+            if proc is None or self.process is not proc:
+                return False
+            try:
+                return proc.poll() is None
+            except Exception:
+                return False
+
+    def _record_listener_ready(self, proc, addr: str) -> None:
+        """Accepts a readiness marker only from the currently supervised child."""
+        with self.lock:
+            if self.process is not proc:
+                return
+            try:
+                if proc.poll() is not None:
+                    return
+            except Exception:
+                return
+            self.listener_addr = addr
+
+    async def wait_listener_ready(self, proc, timeout: float) -> Optional[str]:
+        """Waits (without holding the manager lock) for `proc` to publish its bound listener."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            with self.lock:
+                if self.process is not proc:
+                    return None
+                if self.listener_addr:
+                    return self.listener_addr
+                try:
+                    exited = proc.poll() is not None
+                except Exception:
+                    exited = True
+                if exited:
+                    return None
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.1)
+
+    def supervisor_snapshot(self) -> dict:
+        """Returns a lock-consistent snapshot of the supervised child and launch settings."""
+        with self.lock:
+            running = self.is_running()
+            return {
+                "running": running,
+                "process": self.process,
+                "role": self.role,
+                "model": self.model,
+                "peers": self.peers,
+                "layers": self.layers,
+                "n_ctx": self.n_ctx,
+                "ngl": self.ngl,
+                "bind": self.bind,
+                "listener_addr": self.listener_addr,
+                "launch_started_at": self.launch_started_at,
+                "launch_args": dict(self.last_launch_args) if self.last_launch_args else None,
+            }
 
     def stop(self) -> bool:
         """Stops the managed child process and verifies it has exited."""
         with self.lock:
-            exited = True
-            if self.process is not None:
-                pid = self.process.pid
-                if sys.platform == "win32":
-                    try:
-                        subprocess.run(
-                            ["taskkill", "/F", "/T", "/PID", str(pid)],
-                            capture_output=True,
-                            creationflags=0x08000000,
-                            timeout=5,
-                        )
-                    except Exception:
-                        pass
+            return self._stop_locked(self.process)
+
+    def stop_exact(self, proc) -> bool:
+        """Stops `proc` only if it is still the supervised child; True when exit is confirmed."""
+        with self.lock:
+            if proc is None or self.process is not proc:
+                return False
+            return self._stop_locked(proc)
+
+    def _stop_locked(self, proc) -> bool:
+        exited = True
+        if proc is not None:
+            pid = proc.pid
+            if sys.platform == "win32":
                 try:
-                    self.process.kill()
-                    self.process.wait(timeout=3)
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        capture_output=True,
+                        creationflags=0x08000000,
+                        timeout=5,
+                    )
                 except Exception:
                     pass
-                exited = self.process.poll() is not None
-                if exited:
-                    self.process = None
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            exited = proc.poll() is not None
             if exited:
-                self.role = "idle"
-                self.control_url = None
-                self.supervisor_token = None
-                self.logs.append("[AeroMesh Studio] Node stopped by user.")
-            return exited
+                self.process = None
+        if exited:
+            self.role = "idle"
+            self.control_url = None
+            self.supervisor_token = None
+            self.listener_addr = None
+            self.launch_started_at = None
+            self.logs.append("[AeroMesh Studio] Node stopped by user.")
+        return exited
 
     def build_spawn_env(
         self,
@@ -1482,6 +1570,10 @@ class NodeRuntimeManager:
                 f"[AeroMesh Studio] Started role '{role_clean.upper()}' with model '{os.path.basename(model_path)}' "
                 f"(ctx={safe_n_ctx}, ngl={'ALL' if safe_ngl < 0 else safe_ngl}, bind={safe_bind})"
             )
+            # Every launch starts unverified: the listener marker from a previous
+            # child must never authorize a rotation against the new one.
+            self.listener_addr = None
+            self.launch_started_at = time.monotonic()
             try:
                 creationflags = 0x08000000 if sys.platform == "win32" else 0
                 proc = subprocess.Popen(
@@ -1512,8 +1604,13 @@ class NodeRuntimeManager:
                 def log_reader(p: subprocess.Popen):
                     for line in iter(p.stdout.readline, ""):
                         clean = line.rstrip()
-                        if clean:
-                            self.push_log(clean)
+                        if not clean:
+                            continue
+                        ready_addr = _parse_listener_ready_marker(clean)
+                        if ready_addr is not None:
+                            self._record_listener_ready(p, ready_addr)
+                            continue
+                        self.push_log(clean)
                     p.stdout.close()
 
                 t = threading.Thread(target=log_reader, args=(proc,), daemon=True)
@@ -1528,6 +1625,8 @@ class NodeRuntimeManager:
                     "bind_host": safe_bind,
                 }
             except Exception as e:
+                self.listener_addr = None
+                self.launch_started_at = None
                 self.logs.append(f"[AeroMesh Studio] Failed to start aeromesh.exe: {e}")
                 return {"status": "error", "message": str(e)}
 
@@ -1644,6 +1743,142 @@ class NodeRuntimeManager:
 node_manager = NodeRuntimeManager()
 
 
+# ---------------------------------------------------------------------------
+# MANAGED COORDINATOR OWNERSHIP & READINESS
+# ---------------------------------------------------------------------------
+def _parse_listener_ready_marker(line: str) -> Optional[str]:
+    """Extracts the bound listener address from a supervised engine marker line."""
+    parts = str(line or "").strip().split()
+    if not parts or parts[0] != LISTENER_READY_MARKER:
+        return None
+    for part in parts[1:]:
+        if part.startswith("addr="):
+            addr = part[len("addr="):].strip()
+            return addr or None
+    return None
+
+
+def _split_socket_addr(addr: str) -> Optional[tuple[str, int]]:
+    value = str(addr or "").strip()
+    if not value:
+        return None
+    host, sep, port_raw = value.rpartition(":")
+    if not sep:
+        return None
+    try:
+        port = int(port_raw)
+    except ValueError:
+        return None
+    return _strip_host_brackets(host), port
+
+
+def _direct_loopback_backend_target() -> Optional[tuple[str, int]]:
+    """Returns (host, port) only for a direct IPv4 loopback backend URL."""
+    parsed = urlparse(AEROMESH_BACKEND_URL)
+    if parsed.scheme != "http":
+        return None
+    if (parsed.hostname or "").strip().lower() != "127.0.0.1":
+        return None
+    try:
+        port = parsed.port or 80
+    except ValueError:
+        return None
+    return "127.0.0.1", port
+
+
+def _managed_coordinator_state(snapshot: dict) -> str:
+    """Classifies backend ownership as `managed`, `not_ready`, or `external`.
+
+    A child only proves ownership when it is a live supervisor-launched
+    `coordinator`/`all` process whose confirmed listener (loopback or wildcard
+    IPv4) matches the configured direct loopback backend port. Everything else
+    is externally managed and must be rotated through its own supervisor.
+    """
+    backend = _direct_loopback_backend_target()
+    if backend is None:
+        return "external"
+    if not snapshot.get("running") or snapshot.get("role") not in ("coordinator", "all"):
+        return "external"
+
+    listener = _split_socket_addr(snapshot.get("listener_addr") or "")
+    if listener is None:
+        started = snapshot.get("launch_started_at")
+        if started is not None and (time.monotonic() - float(started)) < NODE_START_DEADLINE_SECONDS:
+            return "not_ready"
+        return "external"
+
+    host, port = listener
+    if host not in ("127.0.0.1", "0.0.0.0") or port != backend[1]:
+        return "external"
+    return "managed"
+
+
+ROTATION_PROBE_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0)
+
+
+def _direct_loopback_client(base_url: str) -> httpx.AsyncClient:
+    """Builds a proxy-free client pinned to the managed coordinator's loopback listener."""
+    return httpx.AsyncClient(
+        base_url=base_url,
+        timeout=ROTATION_PROBE_TIMEOUT,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _bearer_headers(key: str) -> dict:
+    return {"Authorization": f"Bearer {str(key or '').strip()}"}
+
+
+def _is_valid_model_list(status_code: int, payload: Optional[dict]) -> bool:
+    return (
+        status_code == 200
+        and isinstance(payload, dict)
+        and isinstance(payload.get("data"), list)
+    )
+
+
+def _is_invalid_api_key_rejection(status_code: int, payload: Optional[dict]) -> bool:
+    if status_code != 401 or not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return isinstance(error, dict) and error.get("code") == "invalid_api_key"
+
+
+def _active_model_id(payload: Optional[dict]) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    entries = [
+        m for m in (payload.get("data") or [])
+        if isinstance(m, dict) and m.get("id")
+    ]
+    for entry in entries:
+        if entry.get("is_active"):
+            return str(entry["id"])
+    return str(entries[0]["id"]) if entries else ""
+
+
+async def _coordinator_reachable(client) -> bool:
+    try:
+        resp = await client.get("/health")
+        return int(resp.status_code) == 200
+    except Exception:
+        return False
+
+
+async def _coordinator_models_probe(client, key: str) -> tuple[int, Optional[dict]]:
+    """Reads the protected model list with an explicit bearer, never via the shared proxy client."""
+    try:
+        resp = await client.get("/v1/models", headers=_bearer_headers(key))
+    except Exception:
+        return 0, None
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    return int(resp.status_code), payload if isinstance(payload, dict) else None
+
+
 @app.get("/api/node/state", dependencies=[Depends(verify_gateway_access)])
 async def node_state():
     gguf_models = []
@@ -1716,28 +1951,30 @@ async def node_start(request: Request):
         else:
             role = "all"
 
-    res = node_manager.start(
-        role,
-        model,
-        peers,
-        layers=layers,
-        n_ctx=n_ctx,
-        ngl=ngl,
-        bind=bind,
-    )
+    async with _get_node_operation_lock():
+        res = node_manager.start(
+            role,
+            model,
+            peers,
+            layers=layers,
+            n_ctx=n_ctx,
+            ngl=ngl,
+            bind=bind,
+        )
     status_code = 200 if res.get("status") == "ok" else 400
     return JSONResponse(status_code=status_code, content=res)
 
 
 @app.post("/api/node/stop", dependencies=[Depends(verify_gateway_access)])
 async def node_stop():
-    node_manager.stop()
+    async with _get_node_operation_lock():
+        node_manager.stop()
     return {"status": "stopped", "role": "idle"}
 
 
-async def _build_server_config_payload() -> dict:
+async def _build_server_config_payload(*, ensure_key: bool = True) -> dict:
     cfg = _load_server_config()
-    api_key = _ensure_api_key()
+    api_key = _ensure_api_key() if ensure_key else os.environ.get("AEROMESH_API_KEY", "").strip()
     wifi_ip = get_local_wifi_ip()
     ts_ip = get_tailscale_ip()
     ts_connected = bool(ts_ip and ts_ip != "Not Connected")
@@ -1839,26 +2076,28 @@ async def update_server_config_endpoint(request: Request):
     restarted = False
     restart_error = None
     if bool(body.get("apply_restart", False)):
-        with node_manager.lock:
-            is_running = node_manager.is_running()
-            cur_role = node_manager.role
-            cur_model = node_manager.model
-            cur_peers = node_manager.peers
-            cur_layers = node_manager.layers
-        if is_running and cur_role in ("coordinator", "worker", "all") and cur_model:
-            res = node_manager.start(
-                cur_role,
-                cur_model,
-                cur_peers,
-                layers=cur_layers,
-                n_ctx=saved["n_ctx"],
-                ngl=saved["ngl"],
-                bind=saved["bind_host"],
-            )
-            if res.get("status") == "ok":
-                restarted = True
-            else:
-                restart_error = res.get("message")
+        async with _get_node_operation_lock():
+            with node_manager.lock:
+                is_running = node_manager.is_running()
+                cur_role = node_manager.role
+                cur_model = node_manager.model
+                cur_peers = node_manager.peers
+                cur_layers = node_manager.layers
+            if is_running and cur_role in ("coordinator", "worker", "all") and cur_model:
+                res = await asyncio.to_thread(
+                    node_manager.start,
+                    cur_role,
+                    cur_model,
+                    cur_peers,
+                    layers=cur_layers,
+                    n_ctx=saved["n_ctx"],
+                    ngl=saved["ngl"],
+                    bind=saved["bind_host"],
+                )
+                if res.get("status") == "ok":
+                    restarted = True
+                else:
+                    restart_error = res.get("message")
 
     payload = await _build_server_config_payload()
     payload["saved"] = True
@@ -1868,43 +2107,222 @@ async def update_server_config_endpoint(request: Request):
     return payload
 
 
+async def _rotation_result(
+    status_code: int,
+    rotation_status: str,
+    message: str,
+    *,
+    rotated: bool = False,
+    restarted: bool = False,
+    key_saved: bool = False,
+    include_config: bool = False,
+    ensure_key: bool = False,
+    **extra,
+) -> JSONResponse:
+    """Builds a rotation response without ever echoing the previous credential."""
+    payload = await _build_server_config_payload(ensure_key=ensure_key) if include_config else {}
+    payload.update({
+        "rotation_status": rotation_status,
+        "rotated": bool(rotated),
+        "restarted": bool(restarted),
+        "key_saved": bool(key_saved),
+        "message": message,
+    })
+    payload.update(extra)
+    return JSONResponse(status_code=status_code, content=payload)
+
+
+async def _rotate_api_key_transaction() -> JSONResponse:
+    """Rotates the coordinator key only after proving a managed coordinator owns the backend.
+
+    Order of operations mirrors the audit contract: ownership is established
+    before any credential is generated, the original child must exit before the
+    new value is persisted, and `completed` requires the replacement to both
+    accept the new bearer and explicitly reject the previous one.
+    """
+    snapshot = node_manager.supervisor_snapshot()
+    ownership = _managed_coordinator_state(snapshot)
+
+    if ownership == "not_ready":
+        return await _rotation_result(
+            409,
+            "coordinator_not_ready",
+            "The managed coordinator is still starting. Wait for it to bind its listener, then retry the rotation.",
+        )
+    if ownership != "managed":
+        return await _rotation_result(
+            409,
+            "external_rotation_required",
+            "The configured backend is not served by a managed coordinator. Rotate AEROMESH_API_KEY in the coordinator supervisor, then update the gateway .env and reload the gateway.",
+        )
+
+    backend = _direct_loopback_backend_target()
+    base_url = f"http://127.0.0.1:{backend[1]}"
+    previous_key = os.environ.get("AEROMESH_API_KEY", "").strip()
+    if not previous_key:
+        return await _rotation_result(
+            409,
+            "coordinator_not_ready",
+            "The gateway has no current API key to verify against the managed coordinator. Configure AEROMESH_API_KEY and retry.",
+        )
+
+    # Confirm the managed child is actually serving with the current key before
+    # disrupting it, and capture the model that is active right now.
+    async with _direct_loopback_client(base_url) as probe:
+        if not await _coordinator_reachable(probe):
+            return await _rotation_result(
+                409,
+                "coordinator_not_ready",
+                "The managed coordinator listener is bound but not reachable yet. Retry once it reports online.",
+            )
+        current_status, current_models = await _coordinator_models_probe(probe, previous_key)
+
+    if not _is_valid_model_list(current_status, current_models):
+        return await _rotation_result(
+            409,
+            "coordinator_not_ready",
+            "The managed coordinator did not accept the current gateway key. Verify the gateway and coordinator configuration, then retry.",
+        )
+
+    spawn_model = _active_model_id(current_models) or snapshot.get("model") or ""
+    try:
+        _resolve_confined_model_file(spawn_model)
+    except Exception:
+        return await _rotation_result(
+            409,
+            "failed",
+            "The coordinator's active model is not available in the local models directory. Restore the model file before rotating the key.",
+        )
+
+    original = snapshot.get("process")
+    exited = await asyncio.to_thread(node_manager.stop_exact, original)
+    if not exited:
+        return await _rotation_result(
+            500,
+            "failed",
+            "The original managed coordinator did not exit. No key was changed; stop the node manually and retry.",
+        )
+
+    fresh = generate_api_key()
+    try:
+        await asyncio.to_thread(_upsert_env_var, "AEROMESH_API_KEY", fresh)
+    except Exception as exc:
+        logger.warning("Could not persist rotated API key: %s", exc)
+        return await _rotation_result(
+            500,
+            "failed",
+            "The replacement key could not be saved. The original coordinator was stopped and no replacement was started.",
+        )
+
+    launch = dict(snapshot.get("launch_args") or {})
+    start_args = {
+        "role": launch.get("role") or snapshot.get("role") or "coordinator",
+        "model": spawn_model,
+        "peers": launch.get("peers", snapshot.get("peers", "")),
+        "layers": launch.get("layers", snapshot.get("layers", "")),
+        "n_ctx": launch.get("n_ctx", snapshot.get("n_ctx")),
+        "ngl": launch.get("ngl", snapshot.get("ngl")),
+        "bind": launch.get("bind", snapshot.get("bind")),
+    }
+    try:
+        start_res = await asyncio.to_thread(node_manager.start, **start_args)
+    except Exception as exc:
+        start_res = {"status": "error", "message": str(exc)}
+
+    if start_res.get("status") != "ok":
+        return await _rotation_result(
+            503,
+            "activation_pending",
+            "The replacement key was saved but the managed coordinator could not be restarted. Start the managed node to activate the new key.",
+            key_saved=True,
+            include_config=True,
+            ensure_key=True,
+        )
+
+    replacement = node_manager.supervisor_snapshot().get("process")
+    await reset_backend_client()
+    ready_addr = await node_manager.wait_listener_ready(replacement, NODE_START_DEADLINE_SECONDS)
+    if not ready_addr:
+        return await _rotation_result(
+            503,
+            "activation_pending",
+            "The replacement key was saved but the restarted coordinator did not become ready in time. Start the managed node to activate the new key.",
+            key_saved=True,
+            include_config=True,
+            ensure_key=True,
+        )
+
+    async with _direct_loopback_client(base_url) as probe:
+        if not await _coordinator_reachable(probe):
+            return await _rotation_result(
+                503,
+                "activation_pending",
+                "The replacement key was saved but the restarted coordinator is not reachable yet. Start the managed node to activate the new key.",
+                key_saved=True,
+                include_config=True,
+                ensure_key=True,
+            )
+        new_status, new_models = await _coordinator_models_probe(probe, fresh)
+        old_status, old_payload = await _coordinator_models_probe(probe, previous_key)
+
+    # Evidence is only valid while the verified replacement is still the child
+    # that owns the listener.
+    if not node_manager.is_current_child(replacement):
+        return await _rotation_result(
+            503,
+            "activation_pending",
+            "The restarted coordinator exited before verification completed. Start the managed node to activate the new key.",
+            key_saved=True,
+            include_config=True,
+            ensure_key=True,
+        )
+
+    if _is_valid_model_list(new_status, new_models) and _is_invalid_api_key_rejection(old_status, old_payload):
+        return await _rotation_result(
+            200,
+            "completed",
+            "Rotated AEROMESH_API_KEY. The managed coordinator accepted the new key and rejected the previous key.",
+            rotated=True,
+            restarted=True,
+            key_saved=True,
+            include_config=True,
+            ensure_key=True,
+            previous_key_rejected=True,
+        )
+
+    if _is_valid_model_list(old_status, old_payload):
+        stopped = await asyncio.to_thread(node_manager.stop_exact, replacement)
+        return await _rotation_result(
+            503,
+            "activation_pending",
+            (
+                "The restarted coordinator still accepted the previous key and was "
+                + ("stopped." if stopped else "left running because exit was not confirmed.")
+                + " The new key is saved; start the managed node to activate it."
+            ),
+            key_saved=True,
+            include_config=True,
+            ensure_key=True,
+            replacement_stopped=bool(stopped),
+            previous_key_rejected=False,
+        )
+
+    return await _rotation_result(
+        503,
+        "activation_pending",
+        "The restarted coordinator did not clearly accept the new key and reject the previous key. The new key is saved; restart the managed node to activate it.",
+        key_saved=True,
+        include_config=True,
+        ensure_key=True,
+        replacement_stopped=False,
+        previous_key_rejected=False,
+    )
+
+
 @app.post("/api/server/api-key/rotate", dependencies=[Depends(verify_gateway_access)])
 async def rotate_api_key_endpoint():
-    fresh = generate_api_key()
-    _upsert_env_var("AEROMESH_API_KEY", fresh)
-
-    # Restart an active managed coordinator so its in-memory auth middleware
-    # picks up the rotated AEROMESH_API_KEY immediately instead of returning 401.
-    restarted = False
-    restart_error = None
-    with node_manager.lock:
-        is_running = node_manager.is_running()
-        cur_role = node_manager.role
-        cur_model = node_manager.model
-        cur_peers = node_manager.peers
-        cur_layers = node_manager.layers
-    if is_running and cur_role in ("coordinator", "all") and cur_model:
-        saved = _load_server_config()
-        res = node_manager.start(
-            cur_role,
-            cur_model,
-            cur_peers,
-            layers=cur_layers,
-            n_ctx=saved.get("n_ctx", DEFAULT_N_CTX),
-            ngl=saved.get("ngl", DEFAULT_NGL),
-            bind=saved.get("bind_host", "127.0.0.1"),
-        )
-        if res.get("status") == "ok":
-            restarted = True
-        else:
-            restart_error = res.get("message")
-
-    payload = await _build_server_config_payload()
-    payload["rotated"] = True
-    payload["restarted"] = restarted
-    if restart_error:
-        payload["restart_error"] = restart_error
-    return payload
+    async with _get_node_operation_lock():
+        return await _rotate_api_key_transaction()
 
 
 async def _read_json_body(request: Request) -> dict:
@@ -4316,6 +4734,19 @@ def _get_rotation_lock() -> asyncio.Lock:
     return lock
 
 
+_NODE_OPERATION_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_node_operation_lock() -> asyncio.Lock:
+    """Serializes managed-node Start, Stop, restart, and key-rotation transactions."""
+    loop = asyncio.get_running_loop()
+    lock = _NODE_OPERATION_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _NODE_OPERATION_LOCKS[loop] = lock
+    return lock
+
+
 @app.post("/api/cluster/pair/rotate", dependencies=[Depends(verify_gateway_access)])
 async def cluster_pair_rotate():
     global _CLUSTER_KEY_EPOCH
@@ -4332,7 +4763,8 @@ async def cluster_pair_rotate():
         revoked_sync = await peer_sync_server.revoke_active_sessions()
         revoked_sync += peer_sync_jobs.revoke_active_transfers("Cluster key rotated.")
 
-        managed_workers = await node_manager.rotate_managed_workers(new_secret, new_epoch)
+        async with _get_node_operation_lock():
+            managed_workers = await node_manager.rotate_managed_workers(new_secret, new_epoch)
         unmanaged_peers = [
             str(p.get("id") or p.get("node_name") or p.get("worker_endpoint") or "remote-peer")
             for p in load_paired_peers()
