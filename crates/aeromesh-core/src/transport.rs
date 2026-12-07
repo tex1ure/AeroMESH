@@ -1,5 +1,4 @@
 use anyhow::{bail, ensure, Result};
-use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +13,6 @@ use crate::secure_channel::{
     build_hop_transcript, compute_hop_init_proof, constant_time_eq, resolve_local_peer_id,
     verify_hop_resp_proof, ClusterKeyState, HopAuthContext, SecureTcpChannel, SessionLease,
 };
-use crate::shm::{SharedMemoryRingBuffer, DEFAULT_SHM_BUFFER_SIZE};
 use crate::tailscale::{classify_transport_scope, resolve_and_validate_hop_addr};
 
 // ---------------------------------------------------------------------------
@@ -209,95 +207,6 @@ impl TcpPipelineTransport {
             return res;
         }
         self.channel.read_token_response().await
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SHM Transport (Intra-Host Zero-Kernel-Copy Shared Memory)
-// ---------------------------------------------------------------------------
-
-pub struct ShmPipelineTransport {
-    pub send_rb: SharedMemoryRingBuffer,
-    pub recv_rb: SharedMemoryRingBuffer,
-}
-
-impl ShmPipelineTransport {
-    pub fn new_coordinator(channel_id: u16) -> Result<Self> {
-        let base_dir = std::env::temp_dir().join("aeromesh_shm");
-        let forward_path = base_dir.join(format!("channel_{}_fwd.bin", channel_id));
-        let backward_path = base_dir.join(format!("channel_{}_bwd.bin", channel_id));
-
-        let send_rb =
-            SharedMemoryRingBuffer::create_or_open(&forward_path, DEFAULT_SHM_BUFFER_SIZE)?;
-        let recv_rb =
-            SharedMemoryRingBuffer::create_or_open(&backward_path, DEFAULT_SHM_BUFFER_SIZE)?;
-
-        Ok(Self { send_rb, recv_rb })
-    }
-
-    pub fn open_worker(channel_id: u16) -> Result<Self> {
-        let base_dir = std::env::temp_dir().join("aeromesh_shm");
-        let forward_path = base_dir.join(format!("channel_{}_fwd.bin", channel_id));
-        let backward_path = base_dir.join(format!("channel_{}_bwd.bin", channel_id));
-
-        let recv_rb =
-            SharedMemoryRingBuffer::create_or_open(&forward_path, DEFAULT_SHM_BUFFER_SIZE)?;
-        let send_rb =
-            SharedMemoryRingBuffer::create_or_open(&backward_path, DEFAULT_SHM_BUFFER_SIZE)?;
-
-        Ok(Self { send_rb, recv_rb })
-    }
-
-    pub async fn send_activation(&mut self, frame: &ActivationFrame) -> Result<()> {
-        let bytes = frame.encode();
-        self.send_rb.write_slice(&bytes)?;
-        Ok(())
-    }
-
-    pub async fn recv_activation(&mut self) -> Result<ActivationFrame> {
-        let start = std::time::Instant::now();
-        let mut spins = 0u32;
-        loop {
-            if let Some(bytes) = self.recv_rb.read_slice()? {
-                let mut cursor = Cursor::new(bytes);
-                return ActivationFrame::decode_sync(&mut cursor);
-            }
-            if spins < 64 {
-                spins += 1;
-                tokio::task::yield_now().await;
-                continue;
-            }
-            if start.elapsed() > Duration::from_secs(60) {
-                bail!("SHM activation receive timeout");
-            }
-            tokio::time::sleep(Duration::from_micros(200)).await;
-        }
-    }
-
-    pub async fn send_response(&mut self, frame: &TokenResponseFrame) -> Result<()> {
-        let bytes = frame.encode();
-        self.send_rb.write_slice(&bytes)?;
-        Ok(())
-    }
-
-    pub async fn recv_response(&mut self) -> Result<TokenResponseFrame> {
-        let start = std::time::Instant::now();
-        let mut spins = 0u32;
-        loop {
-            if let Some(bytes) = self.recv_rb.read_slice()? {
-                let mut cursor = Cursor::new(bytes);
-                return TokenResponseFrame::decode_sync(&mut cursor);
-            }
-            if spins < 64 {
-                spins += 1;
-                tokio::task::yield_now().await;
-                continue;
-            }
-            if start.elapsed() > Duration::from_secs(60) {
-                bail!("SHM response receive timeout");
-            }
-            tokio::time::sleep(Duration::from_micros(200)).await;
-        }
     }
 }
 
@@ -556,7 +465,6 @@ impl AuthenticatedHopChannel {
 pub enum PipelineTransport {
     Tcp(TcpPipelineTransport),
     Hop(AuthenticatedHopChannel),
-    Shm(ShmPipelineTransport),
 }
 
 impl PipelineTransport {
@@ -564,7 +472,6 @@ impl PipelineTransport {
         match self {
             Self::Tcp(t) => t.send_activation(frame).await,
             Self::Hop(h) => h.send_activation(frame).await,
-            Self::Shm(s) => s.send_activation(frame).await,
         }
     }
 
@@ -574,7 +481,6 @@ impl PipelineTransport {
             Self::Hop(_) => {
                 bail!("Outbound AuthenticatedHopChannel does not receive upstream activations")
             }
-            Self::Shm(s) => s.recv_activation().await,
         }
     }
 
@@ -584,7 +490,6 @@ impl PipelineTransport {
             Self::Hop(_) => {
                 bail!("Outbound AuthenticatedHopChannel does not send token responses upstream")
             }
-            Self::Shm(s) => s.send_response(frame).await,
         }
     }
 
@@ -592,7 +497,6 @@ impl PipelineTransport {
         match self {
             Self::Tcp(t) => t.recv_response().await,
             Self::Hop(h) => h.recv_response().await,
-            Self::Shm(s) => s.recv_response().await,
         }
     }
 
@@ -600,12 +504,7 @@ impl PipelineTransport {
         match self {
             Self::Tcp(t) => t.shutdown().await,
             Self::Hop(h) => h.shutdown().await,
-            Self::Shm(_) => {}
         }
-    }
-
-    pub fn is_shm(&self) -> bool {
-        matches!(self, Self::Shm(_))
     }
 }
 
@@ -616,18 +515,9 @@ impl PipelineTransport {
 pub struct PipelineTransportFactory;
 
 impl PipelineTransportFactory {
-    pub fn is_local_address(addr: &SocketAddr) -> bool {
-        let ip = addr.ip();
-        ip.is_loopback() || ip.is_unspecified()
-    }
-
+    /// Connect over the mutually-authenticated TCP channel. Every separately
+    /// launched worker, including one on loopback, must present credentials.
     pub async fn connect_auto(target: SocketAddr) -> Result<PipelineTransport> {
-        if Self::is_local_address(&target) {
-            let channel_id = target.port();
-            if let Ok(shm_transport) = ShmPipelineTransport::new_coordinator(channel_id) {
-                return Ok(PipelineTransport::Shm(shm_transport));
-            }
-        }
         let tcp_transport = TcpPipelineTransport::connect(target).await?;
         Ok(PipelineTransport::Tcp(tcp_transport))
     }

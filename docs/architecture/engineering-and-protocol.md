@@ -75,12 +75,12 @@ In testing across two RTX 4060 laptops over 5 GHz Wi-Fi + Tailscale WireGuard, t
 
 ---
 
-## 4. Intra-Host Shared Memory (SHM) Transport
+## 4. Intra-Host Execution & Authenticated Loopback Transport
 
-When running a single-machine local mesh (`.\start.ps1 all` or Role 3 in the Desktop Studio), `crates/aeromesh-core/src/shm.rs` bypasses TCP with a lock-free SPSC ring buffer backed by `memmap2`:
+AeroMESH handles single-machine multi-stage setups in one of two ways:
 
-- 64-byte padded `AtomicUsize` head/tail pointers to avoid false sharing.
-- 64-iteration cooperative `tokio::task::yield_now()` spin loop before falling back to microsecond sleep, keeping local handoffs under 100 microseconds.
+- **Attached In-Process Local Mesh (`start --role all` / Role 3):** The coordinator holds Stage 2 in-process via `LocalMeshWorker` and passes typed `ActivationFrame` values directly under the worker mutex with zero network hops and no OS-shared memory-mapped files.
+- **Separately Launched Loopback Worker (`aeromesh worker` + `aeromesh start`):** Separate processes on `127.0.0.1` connect over the same mutually authenticated and encrypted hop TCP channel (`AuthenticatedHopChannel` / AMSH) used for remote peers, enforcing `AEROMESH_WORKER_SECRET` and paired peer identity checks. When upgrading an existing installation that runs separate local coordinator and worker processes, upgrade both binaries together and pair/configure matching worker credentials.
 
 ---
 

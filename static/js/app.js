@@ -290,12 +290,14 @@ window.getApiUrl = window.getApiUrl || function(path) {
   /** True when the active topology sends activations over a network link. */
   function isDistributedTopology() {
     if (!lastClusterPayload) return false;
+    // An attached in-process worker never puts activations on the wire, even
+    // when a loopback address appears in the worker list.
+    if (lastClusterPayload.attached_worker === true) return false;
+    const transport = String(lastClusterPayload.transport || '');
+    if (/In-process|SHM|Shared Memory/i.test(transport)) return false;
     const workers =
       lastClusterPayload.workers || lastClusterPayload.worker_nodes || [];
     if (workers.length > 0) return true;
-    // A shared-memory transport is explicitly intra-host.
-    const transport = String(lastClusterPayload.transport || '');
-    if (/SHM|Shared Memory/i.test(transport)) return false;
     return Boolean(lastClusterPayload.is_direct_wireguard);
   }
 
@@ -311,9 +313,9 @@ window.getApiUrl = window.getApiUrl || function(path) {
     if (!distributed) {
       return {
         isDistributed: false,
-        perTokenKB: '0 KB (shared memory)',
+        perTokenKB: '0 KB (in-process)',
         wireMB: '0.00',
-        transport: (lastClusterPayload && lastClusterPayload.transport) || 'Intra-Host SHM'
+        transport: (lastClusterPayload && lastClusterPayload.transport) || 'In-process local worker'
       };
     }
 
@@ -1419,7 +1421,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
         if (metrics.isDistributed || (metrics.wireMB && parseFloat(metrics.wireMB) > 0)) {
           telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec || '—')} tok/s</span> • <span><i data-lucide="network" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.wireMB || '0.00')} MB Wire</span> • <span><i data-lucide="box" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.perTokenKB || 'not reported')}</span> • <span class="badge-direct-wireguard"><i data-lucide="shield-check" style="width: 12px; height: 12px;"></i> Direct WireGuard</span>`;
         } else {
-          telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec || '—')} tok/s</span> • <span>0.0 MB Wire (SHM)</span>`;
+          telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec || '—')} tok/s</span> • <span>0.0 MB Wire (In-Process)</span>`;
         }
       } else {
         telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> Zero-Weight Mesh</span>`;
@@ -1551,7 +1553,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
           if (liveStats.isDistributed) {
             telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.tokPerSec)} tok/s</span> • <span><i data-lucide="network" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.wireMB || 'unknown')} MB wire</span> • <span><i data-lucide="box" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.perTokenKB)}</span>`;
           } else {
-            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.tokPerSec)} tok/s</span> • <span>0 MB wire (shared memory)</span>`;
+            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(liveStats.tokPerSec)} tok/s</span> • <span>0 MB wire (in-process)</span>`;
           }
           if (window.lucide) lucide.createIcons();
         }
@@ -1580,7 +1582,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
           if (metrics.isDistributed) {
             telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec)} tok/s</span> • <span><i data-lucide="network" style="width: 11px; height: 11px;"></i> ${wire}</span> • <span><i data-lucide="box" style="width: 11px; height: 11px;"></i> ${perToken}</span>`;
           } else {
-            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec)} tok/s</span> • <span>0 MB wire (shared memory)</span>`;
+            telemetryTag.innerHTML = `<span><i data-lucide="zap" style="width: 11px; height: 11px;"></i> ${escapeHtml(metrics.tokPerSec)} tok/s</span> • <span>0 MB wire (in-process)</span>`;
           }
         }
 
@@ -2696,7 +2698,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
           <div class="suggestion-card" id="rm-card-all" style="cursor:pointer;border:1px solid rgba(22,196,86,0.45);background:rgba(22,196,86,0.08);">
             <div class="suggestion-tag" style="color:#16c456;display:inline-flex;align-items:center;gap:6px;"><i data-lucide="network" style="width: 13px; height: 13px;"></i><span>ROLE 3 • FULL LOCAL MESH</span></div>
             <div style="font-weight:700;font-size:15px;color:#fff;margin:2px 0;">Start Full Local Mesh</div>
-            <div style="font-size:12px;color:#a1a1aa;line-height:1.45;">Starts both Worker (:50052) + Coordinator (:8080) on this PC via Zero-Copy Shared Memory and enters Studio.</div>
+            <div style="font-size:12px;color:#a1a1aa;line-height:1.45;">Starts both Worker (:50052) + Coordinator (:8080) on this PC via in-process local mesh (no network hop) and enters Studio.</div>
           </div>
         </div>
 

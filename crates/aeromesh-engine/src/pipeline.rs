@@ -12,9 +12,8 @@ use aeromesh_core::{
     format_hop_spec, overlay_only_pipeline_enabled, parse_hop_spec, resolve_local_peer_id,
     verify_hop_init_proof, wait_for_epoch_advance, ActivationDtype, ActivationFrame,
     AuthenticatedHopChannel, ClusterKeyState, HandshakeRequest, HandshakeResponse, HopAuthContext,
-    PipelineTransport, PipelineTransportFactory, SecretBytes, SecureTcpChannel, SessionLease,
-    ShmPipelineTransport, TokenResponseFrame, FLAG_CLEAR_KV, FLAG_IS_PROMPT,
-    HOP_PROTOCOL_VERSION,
+    PipelineTransport, SecretBytes, SecureTcpChannel, SessionLease, TokenResponseFrame,
+    FLAG_CLEAR_KV, FLAG_IS_PROMPT, HOP_PROTOCOL_VERSION,
 };
 
 use crate::slice_loader::{
@@ -161,7 +160,6 @@ pub struct PipelineWorkerService {
     pub slice_config: LayerSliceConfig,
     pub instance: Arc<Mutex<LlamaPipelineInstance>>,
     pub key_state: Arc<ClusterKeyState>,
-    managed_model: bool,
 }
 
 /// Resolves the configured GPU offload layer count from `AEROMESH_NGL`,
@@ -260,7 +258,6 @@ impl PipelineWorkerService {
             slice_config,
             instance: Arc::new(Mutex::new(instance)),
             key_state,
-            managed_model: false,
         })
     }
 
@@ -277,113 +274,8 @@ impl PipelineWorkerService {
         info!(
             addr = %bind_addr,
             layers = %format!("{}..={}", self.slice_config.layer_start, self.slice_config.layer_end),
-            "⚡ AeroMesh Pipeline Worker listening for coordinator activations (TCP + SHM Ready)"
+            "⚡ AeroMesh Pipeline Worker listening for authenticated coordinator activations (TCP)"
         );
-
-        // Spawn background local SHM worker thread if on localhost
-        if host == "0.0.0.0" || host == "127.0.0.1" {
-            let instance_clone = self.instance.clone();
-            let shm_port = port;
-            let managed_model = self.managed_model;
-            tokio::spawn(async move {
-                // Poll for SHM channel creation by coordinator
-                for _ in 0..60 {
-                    if let Ok(mut shm_transport) = ShmPipelineTransport::open_worker(shm_port) {
-                        info!(port = shm_port, "🚀 Connected to zero-kernel-copy Intra-Host Shared Memory (SHM) channel");
-                        loop {
-                            match shm_transport.recv_activation().await {
-                                Ok(frame) => {
-                                    let start_time = Instant::now();
-                                    let seq_len = frame.header.sequence_length.max(1);
-                                    let start_pos = frame.header.token_position;
-                                    let mut inst = instance_clone.lock().await;
-
-                                    if frame.header.has_flag(FLAG_CLEAR_KV) {
-                                        inst.clear_kv_cache();
-                                    }
-
-                                    // Dynamic model hot-swap on dimension mismatch
-                                    if frame.header.hidden_dim as usize != inst.hidden_dim
-                                        && (managed_model || hot_swap_worker_model(
-                                            &mut inst,
-                                            frame.header.hidden_dim,
-                                            frame.header.layer_index,
-                                        ).is_err())
-                                    {
-                                        warn!("Worker model does not match the incoming SHM activation");
-                                        continue;
-                                    }
-
-                                    let total_elements = match (seq_len as usize)
-                                        .checked_mul(frame.header.hidden_dim as usize)
-                                    {
-                                        Some(elems)
-                                            if elems
-                                                <= (aeromesh_core::MAX_ACTIVATION_PAYLOAD_BYTES
-                                                    as usize) =>
-                                        {
-                                            elems
-                                        }
-                                        _ => {
-                                            error!(
-                                                seq_len = seq_len,
-                                                dim = frame.header.hidden_dim,
-                                                "Oversized or overflowing activation dimensions in SHM; dropping frame"
-                                            );
-                                            continue;
-                                        }
-                                    };
-                                    let mut dequant_buf = vec![0.0f32; total_elements];
-                                    if let Err(e) = frame.dequantize_into(&mut dequant_buf) {
-                                        error!(error = %e, "SHM dequantization error");
-                                        continue;
-                                    }
-
-                                    if let Err(e) = inst.evaluate_activations_to_logits(
-                                        &dequant_buf,
-                                        seq_len,
-                                        start_pos,
-                                    ) {
-                                        error!(error = %e, "SHM Stage 2 forward pass error");
-                                        continue;
-                                    }
-
-                                    let eval_time_ms = start_time.elapsed().as_secs_f32() * 1000.0;
-                                    // `None` keeps the sampler configured at model load;
-                                    // the SHM path carries no per-request sampling config.
-                                    let next_token_id =
-                                        inst.sample_next_token(None, None, None, None).unwrap_or(0);
-                                    let piece_bytes =
-                                        inst.token_to_piece(next_token_id).unwrap_or_default();
-                                    let token_text =
-                                        String::from_utf8_lossy(&piece_bytes).to_string();
-                                    let is_eos = inst.is_eog(next_token_id)
-                                        || token_text.contains("<|im_end|>")
-                                        || token_text.contains("<|endoftext|>")
-                                        || token_text.contains("<|eot_id|>")
-                                        || token_text.contains("</s>");
-
-                                    let resp = TokenResponseFrame {
-                                        session_id: frame.header.session_id,
-                                        sequence_id: frame.header.sequence_id,
-                                        token_id: next_token_id,
-                                        is_eos,
-                                        token_text,
-                                        eval_time_ms,
-                                    };
-
-                                    let _ = shm_transport.send_response(&resp).await;
-                                }
-                                Err(_) => {
-                                    tokio::time::sleep(Duration::from_millis(1)).await;
-                                }
-                            }
-                        }
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-            });
-        }
 
         // Spawn loopback-only supervisor control endpoint when launched under a parent supervisor.
         if let (Ok(ctrl_bind), Ok(sup_token)) = (
@@ -526,21 +418,6 @@ fn hot_swap_worker_model_stage(
     bail!(
         "Worker could not find a local GGUF model in 'models/' matching hidden_dim={}",
         target_hidden_dim
-    )
-}
-
-fn hot_swap_worker_model(
-    inst: &mut LlamaPipelineInstance,
-    target_hidden_dim: u32,
-    boundary_layer: u16,
-) -> Result<LayerSliceConfig> {
-    hot_swap_worker_model_stage(
-        inst,
-        target_hidden_dim,
-        boundary_layer as usize,
-        inst.total_layers.saturating_sub(1),
-        1,
-        2,
     )
 }
 
@@ -1219,10 +1096,177 @@ pub enum CoordinatorStatus {
     Closed,
 }
 
-pub(crate) struct LocalMeshWorker {
-    instance: Arc<Mutex<LlamaPipelineInstance>>,
+/// Model operations the attached local worker needs. Implemented by the native
+/// llama.cpp instance in production and by a recording fake in unit tests.
+pub(crate) trait AttachedWorkerModel: Send {
+    fn hidden_dim(&self) -> usize;
+    fn hot_swap_for_frame(&mut self, frame: &ActivationFrame) -> Result<()>;
+    fn clear_kv_cache(&self);
+    fn evaluate_logits(&mut self, activations: &[f32], seq_len: u32, start_pos: u32) -> Result<()>;
+    fn sample_token(&mut self) -> Result<i32>;
+    fn token_piece(&self, token: i32) -> Result<Vec<u8>>;
+    fn is_end_of_generation(&self, token: i32) -> bool;
+}
+
+impl AttachedWorkerModel for LlamaPipelineInstance {
+    fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+
+    fn hot_swap_for_frame(&mut self, frame: &ActivationFrame) -> Result<()> {
+        let slice = self.slice_config.clone();
+        hot_swap_worker_model_stage(
+            self,
+            frame.header.hidden_dim,
+            slice.layer_start,
+            slice.layer_end,
+            1,
+            2,
+        )?;
+        Ok(())
+    }
+
+    fn clear_kv_cache(&self) {
+        LlamaPipelineInstance::clear_kv_cache(self);
+    }
+
+    fn evaluate_logits(&mut self, activations: &[f32], seq_len: u32, start_pos: u32) -> Result<()> {
+        self.evaluate_activations_to_logits(activations, seq_len, start_pos)
+    }
+
+    fn sample_token(&mut self) -> Result<i32> {
+        self.sample_next_token(None, None, None, None)
+    }
+
+    fn token_piece(&self, token: i32) -> Result<Vec<u8>> {
+        self.token_to_piece(token)
+    }
+
+    fn is_end_of_generation(&self, token: i32) -> bool {
+        self.is_eog(token)
+    }
+}
+
+pub(crate) struct LocalMeshWorker<M: AttachedWorkerModel = LlamaPipelineInstance> {
+    instance: Arc<Mutex<M>>,
     model_path: PathBuf,
     gpu_layers: i32,
+    /// Session whose KV state is currently loaded in this worker. `None` forces
+    /// the first frame to reset the cache even when it is session `0`.
+    active_session_id: std::sync::Mutex<Option<u64>>,
+}
+
+impl LocalMeshWorker<LlamaPipelineInstance> {
+    pub(crate) fn new(
+        instance: Arc<Mutex<LlamaPipelineInstance>>,
+        model_path: PathBuf,
+        gpu_layers: i32,
+    ) -> Self {
+        Self {
+            instance,
+            model_path,
+            gpu_layers,
+            active_session_id: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<M: AttachedWorkerModel> LocalMeshWorker<M> {
+    /// Evaluates one typed activation frame against the attached model under its
+    /// existing lock and returns the terminal-stage token response.
+    pub(crate) async fn evaluate_activation(
+        &self,
+        frame: &ActivationFrame,
+    ) -> Result<TokenResponseFrame> {
+        let seq_len = frame.header.sequence_length.max(1);
+        let start_pos = frame.header.token_position;
+        let seq_id = frame.header.sequence_id;
+        let hidden_dim = frame.header.hidden_dim as usize;
+
+        let total_elements = (seq_len as usize).checked_mul(hidden_dim).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Integer overflow calculating total elements (seq_len={}, dim={})",
+                seq_len,
+                frame.header.hidden_dim
+            )
+        })?;
+        ensure!(
+            total_elements <= (aeromesh_core::MAX_ACTIVATION_PAYLOAD_BYTES as usize),
+            "Total elements ({}) exceeds safety limit ({})",
+            total_elements,
+            aeromesh_core::MAX_ACTIVATION_PAYLOAD_BYTES
+        );
+
+        let start_time = Instant::now();
+        let mut model = self.instance.lock().await;
+
+        if hidden_dim != model.hidden_dim() {
+            info!(
+                worker_dim = model.hidden_dim(),
+                incoming_dim = frame.header.hidden_dim,
+                "🔄 Dynamic model dimension mismatch in attached local worker. Hot-swapping..."
+            );
+            model.hot_swap_for_frame(frame)?;
+        }
+
+        let mut active = self
+            .active_session_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *active != Some(frame.header.session_id) || frame.header.has_flag(FLAG_CLEAR_KV) {
+            info!(
+                session_id = frame.header.session_id,
+                prev_session = ?*active,
+                "🧹 Resetting attached worker KV-cache for new session"
+            );
+            model.clear_kv_cache();
+            *active = Some(frame.header.session_id);
+        }
+        drop(active);
+
+        let mut dequant_buf = vec![0.0f32; total_elements];
+        frame.dequantize_into(&mut dequant_buf)?;
+
+        if seq_id == 0 {
+            if let Err(e) = aeromesh_core::inspect_activations(
+                "Worker_Ingress_Prefill",
+                &dequant_buf,
+                &[seq_len as usize, hidden_dim],
+            ) {
+                error!(
+                    "🚨 Attached worker ingress watchdog assertion failed: {}",
+                    e
+                );
+            }
+        }
+
+        model.evaluate_logits(&dequant_buf, seq_len, start_pos)?;
+        let eval_time_ms = start_time.elapsed().as_secs_f32() * 1000.0;
+
+        // The attached terminal stage owns sampling with the defaults chosen at
+        // model load; typed activation frames carry no per-request sampling.
+        let next_token_id = model.sample_token()?;
+        let piece_bytes = model.token_piece(next_token_id).unwrap_or_default();
+        let token_text = String::from_utf8_lossy(&piece_bytes).to_string();
+        let is_eos = model.is_end_of_generation(next_token_id)
+            || STOP_TOKENS.iter().any(|&tag| token_text.contains(tag));
+
+        Ok(TokenResponseFrame {
+            session_id: frame.header.session_id,
+            sequence_id: seq_id,
+            token_id: next_token_id,
+            is_eos,
+            token_text,
+            eval_time_ms,
+        })
+    }
+
+    fn reset_session_tracking(&self) {
+        match self.active_session_id.lock() {
+            Ok(mut active) => *active = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
 }
 
 pub struct PipelineCoordinatorClient {
@@ -1349,12 +1393,11 @@ impl PipelineCoordinatorClient {
     }
 
     pub fn attach_local_worker(&mut self, worker: &mut PipelineWorkerService, gpu_layers: i32) {
-        worker.managed_model = true;
-        self.local_worker = Some(LocalMeshWorker {
-            instance: worker.instance.clone(),
-            model_path: worker.model_path.clone(),
+        self.local_worker = Some(LocalMeshWorker::new(
+            worker.instance.clone(),
+            worker.model_path.clone(),
             gpu_layers,
-        });
+        ));
     }
 
     /// Gracefully shuts down and drops any cached remote worker connection (used on key rotation).
@@ -1498,12 +1541,16 @@ impl PipelineCoordinatorClient {
         };
 
         if self.local_worker.is_some() {
-            let worker_slice = LayerSliceConfig::new(
-                local_slice.layer_end + 1,
-                total_layers - 1,
-                total_layers,
-            )?;
-            let hidden_dim = self.switch_local_model(&target_model_path, path_ref, &local_slice, &worker_slice, ngl)
+            let worker_slice =
+                LayerSliceConfig::new(local_slice.layer_end + 1, total_layers - 1, total_layers)?;
+            let hidden_dim = self
+                .switch_local_model(
+                    &target_model_path,
+                    path_ref,
+                    &local_slice,
+                    &worker_slice,
+                    ngl,
+                )
                 .await?;
             self.model_path = target_model_path;
             self.local_slice = local_slice;
@@ -1585,10 +1632,14 @@ impl PipelineCoordinatorClient {
         worker_slice: &LayerSliceConfig,
         ngl: i32,
     ) -> Result<usize> {
-        let local = self.local_worker.as_mut().context("Missing local mesh worker")?;
+        let local = self
+            .local_worker
+            .as_mut()
+            .context("Missing local mesh worker")?;
         let mut worker = local.instance.lock().await;
         let previous_worker_slice = worker.slice_config.clone();
-        let was_ready = self.instance.as_ref().is_some_and(|inst| inst.is_ready()) && worker.is_ready();
+        let was_ready =
+            self.instance.as_ref().is_some_and(|inst| inst.is_ready()) && worker.is_ready();
         let n_ctx = self.instance.as_ref().map_or(0, |inst| inst.n_ctx as u32);
 
         // Free both old stages before allocating either new one. The worker
@@ -1599,8 +1650,11 @@ impl PipelineCoordinatorClient {
         drop(self.instance.take());
         worker.close();
 
-        let load = |coord_path: &Path, coord_slice: &LayerSliceConfig,
-                    work_path: &Path, work_slice: &LayerSliceConfig, layers| {
+        let load = |coord_path: &Path,
+                    coord_slice: &LayerSliceConfig,
+                    work_path: &Path,
+                    work_slice: &LayerSliceConfig,
+                    layers| {
             let coord = LlamaPipelineInstance::open(coord_path, coord_slice.clone(), layers, n_ctx)
                 .context("Loading local coordinator stage")?;
             let work = LlamaPipelineInstance::open(work_path, work_slice.clone(), layers, n_ctx)
@@ -1608,7 +1662,13 @@ impl PipelineCoordinatorClient {
             Ok::<_, anyhow::Error>((coord, work))
         };
         let load_target = |layers| {
-            load(coordinator_path, coordinator_slice, worker_path, worker_slice, layers)
+            load(
+                coordinator_path,
+                coordinator_slice,
+                worker_path,
+                worker_slice,
+                layers,
+            )
         };
         let result = load_target(ngl).map(|pair| (pair, ngl)).or_else(|error| {
             if ngl == 0 {
@@ -1624,21 +1684,33 @@ impl PipelineCoordinatorClient {
                 *worker = new_worker;
                 local.model_path = worker_path.to_path_buf();
                 local.gpu_layers = loaded_ngl;
+                // The replacement instance starts with an empty KV cache; make
+                // the next frame reset it explicitly as well.
+                local.reset_session_tracking();
                 Ok(hidden_dim)
             }
             Err(error) => {
                 if was_ready {
-                    match load(&self.model_path, &self.local_slice, &local.model_path,
-                               &previous_worker_slice, local.gpu_layers) {
+                    match load(
+                        &self.model_path,
+                        &self.local_slice,
+                        &local.model_path,
+                        &previous_worker_slice,
+                        local.gpu_layers,
+                    ) {
                         Ok((coord, restored_worker)) => {
                             self.instance = Some(coord);
                             *worker = restored_worker;
+                            local.reset_session_tracking();
                             self.status = CoordinatorStatus::Ready;
-                            return Err(error.context("Could not switch models. Restored the previous model"));
+                            return Err(error
+                                .context("Could not switch models. Restored the previous model"));
                         }
                         Err(restore_error) => {
                             self.status = CoordinatorStatus::Failed(restore_error.to_string());
-                            return Err(error.context(format!("Could not restore the previous model: {restore_error:#}")));
+                            return Err(error.context(format!(
+                                "Could not restore the previous model: {restore_error:#}"
+                            )));
                         }
                     }
                 }
@@ -1649,26 +1721,18 @@ impl PipelineCoordinatorClient {
     }
 
     pub async fn ensure_connected(&mut self) -> Result<()> {
-        if self.transport.is_some() || self.worker_addrs.is_empty() {
+        // The attached local worker is reached in-process; no socket, key, or
+        // peer identity is required. Keep the connection ready so status and
+        // generation do not attempt network setup for this topology.
+        if self.transport.is_some() || self.worker_addrs.is_empty() || self.local_worker.is_some() {
             return Ok(());
         }
 
         let target_worker = self.worker_addrs[0];
         info!(worker = %target_worker, "Connecting to Stage 2 Pipeline Worker");
 
-        if PipelineTransportFactory::is_local_address(&target_worker) {
-            let t0 = Instant::now();
-            let channel_id = target_worker.port();
-            if let Ok(shm_transport) = ShmPipelineTransport::new_coordinator(channel_id) {
-                let rtt = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                info!(worker = %target_worker, rtt_ms = rtt, "✅ Connected to Stage 2 Worker via Zero-Copy SHM");
-                self.last_rtt_ms = Some(rtt);
-                self.transport = Some(PipelineTransport::Shm(shm_transport));
-                return Ok(());
-            }
-        }
-
-        // Remote TCP Connection & Destination-Bound Per-Hop Authentication (aeromesh-hop-v2)
+        // Every separately launched worker, including a loopback worker, must
+        // complete the destination-bound authenticated hop exchange.
         if self.key_state.epoch() == 0 {
             bail!("AEROMESH_WORKER_SECRET is not set; refusing unauthenticated remote worker handshake");
         }
@@ -1771,13 +1835,25 @@ impl PipelineCoordinatorClient {
         session_id: u64,
         token_tx: Option<mpsc::Sender<Vec<u8>>>,
     ) -> Result<(String, Vec<String>)> {
-        let _ = self.ensure_connected().await;
+        if let Err(err) = self.ensure_connected().await {
+            let err_msg = format!(
+                "Failed to establish verified connection to Stage 2 Worker ({:?}): {:#}",
+                self.worker_addrs, err
+            );
+            tracing::error!("{}", err_msg);
+            if let Some(ref tx) = token_tx {
+                let _ = tx.send(err_msg.as_bytes().to_vec()).await;
+            }
+            bail!(err_msg);
+        }
 
         let total_stages = (self.worker_addrs.len() + 1) as u8;
-        let transport_tag = match self.transport {
-            Some(ref t) if t.is_shm() => "Intra-Host Zero-Copy SHM Ring Buffer",
-            Some(_) => "Low-Latency Tuned TCP Socket",
-            None => "Local CPU/GPU Direct Execution",
+        let transport_tag = if self.local_worker.is_some() {
+            "In-process local worker (typed activation handoff, no network)"
+        } else if self.transport.is_some() {
+            "Low-Latency Tuned TCP Socket"
+        } else {
+            "Local CPU/GPU Direct Execution"
         };
 
         // Effective sampling configuration for this generation: overlay the
@@ -1902,88 +1978,102 @@ impl PipelineCoordinatorClient {
         let mut first_token_text = String::new();
         let mut is_first_eos = false;
 
-        // Stream Quantized Prefill Activation Frame [S * hidden_dim]
-        let mut transport_ok = false;
-        if let Some(ref mut transport) = self.transport {
-            // The prefill frame always carries FLAG_CLEAR_KV: the coordinator
-            // has just cleared its own cache and the worker must do the same so
-            // both stages start from an empty KV history for this prompt.
-            let prefill_frame = ActivationFrame::from_f32_matrix_quantized_stage(
-                session_id,
-                0,
-                prompt_len,
-                0,
-                0,
-                total_stages,
-                self.local_slice.layer_end as u16,
-                self.hidden_dim as u32,
-                &prefill_activations,
-                self.target_dtype,
-                FLAG_IS_PROMPT | FLAG_CLEAR_KV,
-            );
-            if transport.send_activation(&prefill_frame).await.is_ok() {
-                if let Ok(resp) = transport.recv_response().await {
-                    first_token_id = resp.token_id;
-                    first_token_text = resp.token_text;
-                    is_first_eos = resp.is_eos;
-                    transport_ok = true;
-                }
-            }
-        }
+        // The prefill frame always carries FLAG_CLEAR_KV: the coordinator has
+        // just cleared its own cache and the downstream stage must do the same
+        // so both start from an empty KV history for this prompt.
+        let prefill_frame = ActivationFrame::from_f32_matrix_quantized_stage(
+            session_id,
+            0,
+            prompt_len,
+            0,
+            0,
+            total_stages,
+            self.local_slice.layer_end as u16,
+            self.hidden_dim as u32,
+            &prefill_activations,
+            self.target_dtype,
+            FLAG_IS_PROMPT | FLAG_CLEAR_KV,
+        );
 
-        if !transport_ok && !self.worker_addrs.is_empty() {
-            tracing::info!("🔄 Re-establishing transport connection to pipeline worker...");
-            self.transport = None;
-            if self.ensure_connected().await.is_ok() {
-                if let Some(ref mut transport) = self.transport {
-                    let prefill_frame = ActivationFrame::from_f32_matrix_quantized_stage(
-                        session_id,
-                        0,
-                        prompt_len,
-                        0,
-                        0,
-                        total_stages,
-                        self.local_slice.layer_end as u16,
-                        self.hidden_dim as u32,
-                        &prefill_activations,
-                        self.target_dtype,
-                        FLAG_IS_PROMPT | FLAG_CLEAR_KV,
-                    );
-                    if transport.send_activation(&prefill_frame).await.is_ok() {
-                        if let Ok(resp) = transport.recv_response().await {
-                            first_token_id = resp.token_id;
-                            first_token_text = resp.token_text;
-                            is_first_eos = resp.is_eos;
-                            transport_ok = true;
-                        }
+        if let Some(local) = self.local_worker.as_ref() {
+            // Attached topology: hand the typed frame straight to the in-process
+            // worker. Failures are local pipeline errors, never silent fallbacks.
+            let resp = local
+                .evaluate_activation(&prefill_frame)
+                .await
+                .context("Attached local pipeline worker failed during prefill")?;
+            first_token_id = resp.token_id;
+            first_token_text = resp.token_text;
+            is_first_eos = resp.is_eos;
+        } else {
+            let mut transport_ok = false;
+            if let Some(ref mut transport) = self.transport {
+                if transport.send_activation(&prefill_frame).await.is_ok() {
+                    if let Ok(resp) = transport.recv_response().await {
+                        first_token_id = resp.token_id;
+                        first_token_text = resp.token_text;
+                        is_first_eos = resp.is_eos;
+                        transport_ok = true;
                     }
                 }
             }
-        }
 
-        if !transport_ok {
-            if !self.worker_addrs.is_empty() {
-                let err_msg = format!(
-                    "Stage 2 Worker node ({:?}) is disconnected or unreachable. Ensure 'aeromesh worker' is running on the worker machine.",
-                    self.worker_addrs
-                );
-                tracing::error!("{}", err_msg);
-                if let Some(ref tx) = token_tx {
-                    let _ = tx.send(err_msg.as_bytes().to_vec()).await;
+            let mut reconnect_err: Option<anyhow::Error> = None;
+            if !transport_ok && !self.worker_addrs.is_empty() {
+                tracing::info!("🔄 Re-establishing transport connection to pipeline worker...");
+                self.transport = None;
+                match self.ensure_connected().await {
+                    Ok(()) => {
+                        if let Some(ref mut transport) = self.transport {
+                            if let Err(e) = transport.send_activation(&prefill_frame).await {
+                                reconnect_err = Some(e);
+                            } else {
+                                match transport.recv_response().await {
+                                    Ok(resp) => {
+                                        first_token_id = resp.token_id;
+                                        first_token_text = resp.token_text;
+                                        is_first_eos = resp.is_eos;
+                                        transport_ok = true;
+                                    }
+                                    Err(e) => reconnect_err = Some(e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => reconnect_err = Some(e),
                 }
-                bail!(err_msg);
             }
 
-            let inst = self.get_instance_mut()?;
-            first_token_id = inst.sample_next_token(
-                Some(sampling.temperature),
-                Some(sampling.top_p),
-                Some(sampling.top_k),
-                Some(sampling.min_p),
-            )?;
-            is_first_eos = inst.is_eog(first_token_id);
-            let piece_bytes = inst.token_to_piece(first_token_id).unwrap_or_default();
-            first_token_text = String::from_utf8_lossy(&piece_bytes).to_string();
+            if !transport_ok {
+                if !self.worker_addrs.is_empty() {
+                    let err_msg = match reconnect_err {
+                        Some(err) => format!(
+                            "Stage 2 Worker node ({:?}) connection failed: {:#}",
+                            self.worker_addrs, err
+                        ),
+                        None => format!(
+                            "Stage 2 Worker node ({:?}) is disconnected or unreachable. Ensure 'aeromesh worker' is running on the worker machine.",
+                            self.worker_addrs
+                        ),
+                    };
+                    tracing::error!("{}", err_msg);
+                    if let Some(ref tx) = token_tx {
+                        let _ = tx.send(err_msg.as_bytes().to_vec()).await;
+                    }
+                    bail!(err_msg);
+                }
+
+                let inst = self.get_instance_mut()?;
+                first_token_id = inst.sample_next_token(
+                    Some(sampling.temperature),
+                    Some(sampling.top_p),
+                    Some(sampling.top_k),
+                    Some(sampling.min_p),
+                )?;
+                is_first_eos = inst.is_eog(first_token_id);
+                let piece_bytes = inst.token_to_piece(first_token_id).unwrap_or_default();
+                first_token_text = String::from_utf8_lossy(&piece_bytes).to_string();
+            }
         }
 
         let is_first_stop = is_first_eos
@@ -2034,60 +2124,72 @@ impl PipelineCoordinatorClient {
                 let mut next_token_id = 0;
                 let mut token_text = String::new();
                 let mut is_eos = false;
-                let mut decode_transport_ok = false;
 
                 // Stream single-token quantized activation frame [1 * hidden_dim: 1.50 KB or 5.12 KB]
-                if let Some(ref mut transport) = self.transport {
-                    let decode_frame = ActivationFrame::from_f32_matrix_quantized_stage(
-                        session_id,
-                        seq_id as u64,
-                        1,
-                        current_pos,
-                        0,
-                        total_stages,
-                        self.local_slice.layer_end as u16,
-                        self.hidden_dim as u32,
-                        &decode_act_buf,
-                        self.target_dtype,
-                        0,
-                    );
-                    if transport.send_activation(&decode_frame).await.is_ok() {
-                        if let Ok(resp) = transport.recv_response().await {
-                            next_token_id = resp.token_id;
-                            token_text = resp.token_text;
-                            is_eos = resp.is_eos;
-                            decode_transport_ok = true;
+                let decode_frame = ActivationFrame::from_f32_matrix_quantized_stage(
+                    session_id,
+                    seq_id as u64,
+                    1,
+                    current_pos,
+                    0,
+                    total_stages,
+                    self.local_slice.layer_end as u16,
+                    self.hidden_dim as u32,
+                    &decode_act_buf,
+                    self.target_dtype,
+                    0,
+                );
+
+                if let Some(local) = self.local_worker.as_ref() {
+                    let resp = local
+                        .evaluate_activation(&decode_frame)
+                        .await
+                        .context("Attached local pipeline worker failed during decode")?;
+                    next_token_id = resp.token_id;
+                    token_text = resp.token_text;
+                    is_eos = resp.is_eos;
+                } else {
+                    let mut decode_transport_ok = false;
+                    if let Some(ref mut transport) = self.transport {
+                        if transport.send_activation(&decode_frame).await.is_ok() {
+                            if let Ok(resp) = transport.recv_response().await {
+                                next_token_id = resp.token_id;
+                                token_text = resp.token_text;
+                                is_eos = resp.is_eos;
+                                decode_transport_ok = true;
+                            }
+                        }
+                        if !decode_transport_ok {
+                            self.transport = None;
                         }
                     }
+
                     if !decode_transport_ok {
-                        self.transport = None;
-                    }
-                }
-
-                if !decode_transport_ok {
-                    if !self.worker_addrs.is_empty() {
-                        let err_msg = format!(
-                            "Connection to Stage 2 Worker ({:?}) lost during token generation (step {}).",
-                            self.worker_addrs, seq_id
-                        );
-                        tracing::error!("{}", err_msg);
-                        if let Some(ref tx) = token_tx {
-                            let _ = tx.send(err_msg.as_bytes().to_vec()).await;
+                        if !self.worker_addrs.is_empty() {
+                            let err_msg = format!(
+                                "Connection to Stage 2 Worker ({:?}) lost during token generation (step {}).",
+                                self.worker_addrs, seq_id
+                            );
+                            tracing::error!("{}", err_msg);
+                            if let Some(ref tx) = token_tx {
+                                let _ = tx.send(err_msg.as_bytes().to_vec()).await;
+                            }
+                            bail!(err_msg);
                         }
-                        bail!(err_msg);
-                    }
 
-                    let inst = self.get_instance_mut()?;
-                    next_token_id = inst.sample_next_token(
-                        Some(sampling.temperature),
-                        Some(sampling.top_p),
-                        Some(sampling.top_k),
-                        Some(sampling.min_p),
-                    )?;
-                    let token_piece_bytes = inst.token_to_piece(next_token_id).unwrap_or_default();
-                    token_text = String::from_utf8_lossy(&token_piece_bytes).to_string();
-                    is_eos = inst.is_eog(next_token_id)
-                        || STOP_TOKENS.iter().any(|&tag| token_text.contains(tag));
+                        let inst = self.get_instance_mut()?;
+                        next_token_id = inst.sample_next_token(
+                            Some(sampling.temperature),
+                            Some(sampling.top_p),
+                            Some(sampling.top_k),
+                            Some(sampling.min_p),
+                        )?;
+                        let token_piece_bytes =
+                            inst.token_to_piece(next_token_id).unwrap_or_default();
+                        token_text = String::from_utf8_lossy(&token_piece_bytes).to_string();
+                        is_eos = inst.is_eog(next_token_id)
+                            || STOP_TOKENS.iter().any(|&tag| token_text.contains(tag));
+                    }
                 }
 
                 let is_stop_token = is_eos
@@ -2382,7 +2484,9 @@ mod tests_pipeline_safety {
             local_worker: None,
         };
 
-        let res = client.switch_model("completely_non_existent_model_file.gguf").await;
+        let res = client
+            .switch_model("completely_non_existent_model_file.gguf")
+            .await;
         assert!(res.is_err(), "switch_model must fail on non-existent file");
         // Old model instance must NOT have been taken or closed
         assert!(client.instance.is_some(), "Instance must still be present");
@@ -2511,7 +2615,8 @@ mod tests_worker_auth {
         Ok((ch, req, ctx, secret.to_string()))
     }
 
-    static WORKER_AUTH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static WORKER_AUTH_ENV_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     async fn accept_pending_for_test(
         listener: &TcpListener,
@@ -3434,5 +3539,530 @@ mod tests_key_rotation {
         assert!(worker_err.contains("revoked"));
         assert_eq!(key_state.verify(b"key_v1"), None);
         assert_eq!(key_state.verify(b"key_v2"), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod tests_local_worker_ipc {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct FakeAttachedWorkerModel {
+        hidden_dim: usize,
+        clear_kv_calls: Arc<AtomicUsize>,
+        evaluated: Arc<std::sync::Mutex<Vec<(Vec<f32>, u32, u32)>>>,
+        queued_tokens: VecDeque<(i32, String, bool)>,
+        last_sampled: Option<(i32, String, bool)>,
+    }
+
+    impl FakeAttachedWorkerModel {
+        fn new(
+            hidden_dim: usize,
+            tokens: Vec<(i32, &str, bool)>,
+            clear_kv_calls: Arc<AtomicUsize>,
+            evaluated: Arc<std::sync::Mutex<Vec<(Vec<f32>, u32, u32)>>>,
+        ) -> Self {
+            Self {
+                hidden_dim,
+                clear_kv_calls,
+                evaluated,
+                queued_tokens: tokens
+                    .into_iter()
+                    .map(|(id, txt, eos)| (id, txt.to_string(), eos))
+                    .collect(),
+                last_sampled: None,
+            }
+        }
+    }
+
+    impl AttachedWorkerModel for FakeAttachedWorkerModel {
+        fn hidden_dim(&self) -> usize {
+            self.hidden_dim
+        }
+
+        fn hot_swap_for_frame(&mut self, _frame: &ActivationFrame) -> Result<()> {
+            Ok(())
+        }
+
+        fn clear_kv_cache(&self) {
+            self.clear_kv_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn evaluate_logits(
+            &mut self,
+            activations: &[f32],
+            seq_len: u32,
+            start_pos: u32,
+        ) -> Result<()> {
+            self.evaluated
+                .lock()
+                .unwrap()
+                .push((activations.to_vec(), seq_len, start_pos));
+            Ok(())
+        }
+
+        fn sample_token(&mut self) -> Result<i32> {
+            let next = self
+                .queued_tokens
+                .pop_front()
+                .unwrap_or((999, "eos".to_string(), true));
+            let id = next.0;
+            self.last_sampled = Some(next);
+            Ok(id)
+        }
+
+        fn token_piece(&self, token: i32) -> Result<Vec<u8>> {
+            if let Some((id, ref txt, _)) = self.last_sampled {
+                if id == token {
+                    return Ok(txt.as_bytes().to_vec());
+                }
+            }
+            Ok(Vec::new())
+        }
+
+        fn is_end_of_generation(&self, token: i32) -> bool {
+            self.last_sampled
+                .as_ref()
+                .is_some_and(|(id, _, eos)| *id == token && *eos)
+        }
+    }
+
+    fn make_test_client(
+        worker_addrs: Vec<SocketAddr>,
+        worker_peer_ids: Vec<String>,
+        key_state: Arc<ClusterKeyState>,
+    ) -> PipelineCoordinatorClient {
+        PipelineCoordinatorClient {
+            model_path: PathBuf::from("mock.gguf"),
+            local_slice: LayerSliceConfig::new(0, 15, 32).unwrap(),
+            worker_addrs,
+            worker_peer_ids,
+            instance: None,
+            status: CoordinatorStatus::Ready,
+            hidden_dim: 4,
+            total_layers: 32,
+            transport: None,
+            last_rtt_ms: None,
+            target_dtype: aeromesh_core::ActivationDtype::RawF32,
+            sampling: None,
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            key_state,
+            local_worker: None,
+        }
+    }
+
+    fn shm_temp_entries() -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("aeromesh_shm") {
+                    names.insert(name);
+                }
+            }
+        }
+        names
+    }
+
+    #[tokio::test]
+    async fn test_local_worker_ipc_attached_stage() {
+        let _lock = super::tests_worker_auth::WORKER_AUTH_ENV_LOCK.lock().await;
+        let _secret_guard = EnvVarGuard::set("AEROMESH_WORKER_SECRET", "");
+        let shm_before = shm_temp_entries();
+
+        let clear_kv_calls = Arc::new(AtomicUsize::new(0));
+        let evaluated = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fake = FakeAttachedWorkerModel::new(
+            4,
+            vec![(101, "hel", false), (102, "lo", true)],
+            clear_kv_calls.clone(),
+            evaluated.clone(),
+        );
+        let worker = LocalMeshWorker {
+            instance: Arc::new(Mutex::new(fake)),
+            model_path: PathBuf::from("local-stage2.gguf"),
+            gpu_layers: 0,
+            active_session_id: std::sync::Mutex::new(None),
+        };
+
+        let prefill_acts = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let prefill = ActivationFrame::from_f32_matrix_quantized_stage(
+            10,
+            0,
+            2,
+            0,
+            0,
+            2,
+            15,
+            4,
+            &prefill_acts,
+            aeromesh_core::ActivationDtype::RawF32,
+            FLAG_IS_PROMPT | FLAG_CLEAR_KV,
+        );
+        let r1 = worker.evaluate_activation(&prefill).await.unwrap();
+        assert_eq!(r1.token_id, 101);
+        assert_eq!(r1.token_text, "hel");
+        assert!(!r1.is_eos);
+        assert_eq!(clear_kv_calls.load(Ordering::SeqCst), 1);
+
+        let decode_acts = vec![0.5f32, 1.5, 2.5, 3.5];
+        let decode = ActivationFrame::from_f32_matrix_quantized_stage(
+            10,
+            1,
+            1,
+            2,
+            0,
+            2,
+            15,
+            4,
+            &decode_acts,
+            aeromesh_core::ActivationDtype::RawF32,
+            0,
+        );
+        let r2 = worker.evaluate_activation(&decode).await.unwrap();
+        assert_eq!(r2.token_id, 102);
+        assert_eq!(r2.token_text, "lo");
+        assert!(r2.is_eos);
+        assert_eq!(clear_kv_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(evaluated.lock().unwrap().len(), 2);
+
+        let next_prefill = ActivationFrame::from_f32_matrix_quantized_stage(
+            11,
+            0,
+            1,
+            0,
+            0,
+            2,
+            15,
+            4,
+            &decode_acts,
+            aeromesh_core::ActivationDtype::RawF32,
+            FLAG_IS_PROMPT | FLAG_CLEAR_KV,
+        );
+        let _ = worker.evaluate_activation(&next_prefill).await.unwrap();
+        assert_eq!(clear_kv_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(shm_temp_entries(), shm_before);
+    }
+
+    #[tokio::test]
+    async fn test_local_worker_ipc_separate_loopback() {
+        let _lock = super::tests_worker_auth::WORKER_AUTH_ENV_LOCK.lock().await;
+        let _secret_guard = EnvVarGuard::set("AEROMESH_WORKER_SECRET", "");
+        let _allow_guard = EnvVarGuard::set("AEROMESH_ALLOWED_PEER_IDS", "");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Missing secret on a separate loopback worker must fail in generate_pipeline
+        // before sending any activation bytes.
+        let mut client_no_key = make_test_client(
+            vec![addr],
+            vec!["worker-b".to_string()],
+            Arc::new(ClusterKeyState::new("")),
+        );
+        let err = client_no_key
+            .generate_pipeline("hello", 4, 0.7, 0.9, 1, None)
+            .await
+            .expect_err("Missing worker secret must fail cleanly");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("AEROMESH_WORKER_SECRET"),
+            "expected missing secret error, got: {msg}"
+        );
+
+        // 2. Peer identity mismatch on loopback worker must abort before activations.
+        let ks = Arc::new(ClusterKeyState::new("loopback-shared-secret"));
+        let ks_srv = ks.clone();
+        let wrong_srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ = SecureTcpChannel::accept_with_config(
+                sock,
+                "loopback-shared-secret",
+                "wrong-worker-a",
+                &[],
+                &std::collections::HashMap::new(),
+            )
+            .await;
+            ks_srv.epoch()
+        });
+        let mut client_bad_peer = make_test_client(
+            vec![addr],
+            vec!["expected-worker-b".to_string()],
+            ks.clone(),
+        );
+        let peer_err = client_bad_peer
+            .generate_pipeline("hello", 4, 0.7, 0.9, 2, None)
+            .await
+            .expect_err("Peer identity mismatch must abort before sending activations");
+        let peer_msg = format!("{peer_err:#}");
+        assert!(
+            peer_msg.contains("expected-worker-b")
+                || peer_msg.contains("peer")
+                || peer_msg.contains("mismatch")
+                || peer_msg.contains("identity"),
+            "expected peer auth error, got: {peer_msg}"
+        );
+        let _ = wrong_srv.await;
+
+        // 3. Matching shared key + peer ID over loopback establishes Verified Hop TCP.
+        let expected_local_worker_id = resolve_local_peer_id("worker");
+        let valid_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let valid_addr = valid_listener.local_addr().unwrap();
+        let adm = Arc::new(Semaphore::new(4));
+        let ks_valid = ks.clone();
+        let adm_srv = adm.clone();
+        let srv_worker_id = expected_local_worker_id.clone();
+        let srv_task = tokio::spawn(async move {
+            let (sock, peer) = valid_listener.accept().await.unwrap();
+            let pending =
+                PendingWorkerConnection::try_admit(sock, peer, &adm_srv, Duration::from_secs(5))
+                    .unwrap();
+            let mut verified = verify_worker_preauth(pending, &ks_valid, &srv_worker_id)
+                .await
+                .unwrap();
+            send_verified_hop_response_and_rekey(
+                &mut verified.channel,
+                &verified.hop_ctx,
+                &verified.active_secret,
+                &srv_worker_id,
+                verified.req.initiator_nonce,
+                16,
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut client_ok = make_test_client(vec![valid_addr], Vec::new(), ks.clone());
+        client_ok.ensure_connected().await.unwrap();
+        assert!(matches!(
+            client_ok.transport,
+            Some(PipelineTransport::Hop(_))
+        ));
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_worker_ipc_model_switch() {
+        let clear_a = Arc::new(AtomicUsize::new(0));
+        let eval_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model_a =
+            FakeAttachedWorkerModel::new(4, vec![(1, "a", false)], clear_a.clone(), eval_a.clone());
+        let mut worker_a = LocalMeshWorker {
+            instance: Arc::new(Mutex::new(model_a)),
+            model_path: PathBuf::from("model-a.gguf"),
+            gpu_layers: 0,
+            active_session_id: std::sync::Mutex::new(None),
+        };
+
+        let clear_b = Arc::new(AtomicUsize::new(0));
+        let eval_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let model_b =
+            FakeAttachedWorkerModel::new(4, vec![(2, "b", false)], clear_b.clone(), eval_b.clone());
+        let worker_b = LocalMeshWorker {
+            instance: Arc::new(Mutex::new(model_b)),
+            model_path: PathBuf::from("model-b.gguf"),
+            gpu_layers: 0,
+            active_session_id: std::sync::Mutex::new(None),
+        };
+
+        let frame_a1 = ActivationFrame::from_f32_matrix_quantized_stage(
+            42,
+            0,
+            1,
+            0,
+            0,
+            2,
+            15,
+            4,
+            &[1.0f32; 4],
+            aeromesh_core::ActivationDtype::RawF32,
+            FLAG_IS_PROMPT | FLAG_CLEAR_KV,
+        );
+        let _ = worker_a.evaluate_activation(&frame_a1).await.unwrap();
+        assert_eq!(clear_a.load(Ordering::SeqCst), 1);
+        assert_eq!(clear_b.load(Ordering::SeqCst), 0);
+
+        // Simulate switching model inside worker_a while leaving worker_b untouched.
+        let clear_a2 = Arc::new(AtomicUsize::new(0));
+        let eval_a2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let mut guard = worker_a.instance.lock().await;
+            *guard = FakeAttachedWorkerModel::new(
+                8,
+                vec![(3, "switched", true)],
+                clear_a2.clone(),
+                eval_a2.clone(),
+            );
+        }
+        worker_a.model_path = PathBuf::from("model-switched.gguf");
+        worker_a.reset_session_tracking();
+
+        // Next frame uses the same session_id (42) without FLAG_CLEAR_KV and
+        // must still clear the new instance's KV cache because tracking reset.
+        let frame_a2 = ActivationFrame::from_f32_matrix_quantized_stage(
+            42,
+            1,
+            1,
+            1,
+            0,
+            2,
+            15,
+            8,
+            &[2.0f32; 8],
+            aeromesh_core::ActivationDtype::RawF32,
+            0,
+        );
+        let r2 = worker_a.evaluate_activation(&frame_a2).await.unwrap();
+        assert_eq!(r2.token_id, 3);
+        assert_eq!(r2.token_text, "switched");
+        assert_eq!(clear_a2.load(Ordering::SeqCst), 1);
+        assert_eq!(clear_b.load(Ordering::SeqCst), 0);
+        assert_eq!(eval_b.lock().unwrap().len(), 0);
+
+        // Evaluating on worker_b keeps its own model/session state isolated.
+        let rb = worker_b.evaluate_activation(&frame_a1).await.unwrap();
+        assert_eq!(rb.token_id, 2);
+        assert_eq!(clear_b.load(Ordering::SeqCst), 1);
+        assert_eq!(eval_b.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_local_worker_ipc_status() {
+        let loopback_addr: SocketAddr = "127.0.0.1:50052".parse().unwrap();
+
+        // 1. Attached local worker reports in-process status even while busy.
+        let ks = Arc::new(ClusterKeyState::new(""));
+        let client_attached = make_test_client(vec![loopback_addr], Vec::new(), ks.clone());
+        let attached_state = Arc::new(crate::server::AppState {
+            coordinator: Mutex::new(client_attached),
+            model_name: Mutex::new("mock.gguf".to_string()),
+            cluster_meta: std::sync::RwLock::new(crate::server::ClusterMeta {
+                model_path: "mock.gguf".to_string(),
+                local_layer_start: 0,
+                local_layer_end: 15,
+                total_layers: 32,
+                hidden_dim: 4,
+                workers: vec![loopback_addr.to_string()],
+                attached_worker: true,
+            }),
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            key_state: ks.clone(),
+            supervisor_control_token: String::new(),
+        });
+
+        let idle_json =
+            crate::server::handle_cluster_status(axum::extract::State(attached_state.clone()))
+                .await
+                .0;
+        assert_eq!(idle_json["transport"], "In-process local worker");
+        assert_eq!(idle_json["connected"], true);
+        assert_eq!(idle_json["cluster_status"], "ONLINE");
+        assert_eq!(idle_json["rtt_ms"], 0.0);
+        assert_eq!(idle_json["state"], "online_idle");
+
+        {
+            let _busy = attached_state.coordinator.lock().await;
+            let busy_json =
+                crate::server::handle_cluster_status(axum::extract::State(attached_state.clone()))
+                    .await
+                    .0;
+            assert_eq!(busy_json["transport"], "In-process local worker");
+            assert_eq!(busy_json["connected"], true);
+            assert_eq!(busy_json["cluster_status"], "ONLINE");
+            assert_eq!(busy_json["rtt_ms"], 0.0);
+            assert_eq!(busy_json["state"], "online_generating");
+        }
+
+        // 2. Separate loopback worker connected reports Authenticated TCP (loopback).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bound = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let _ch = SecureTcpChannel::accept_with_config(
+                sock,
+                "k",
+                "worker-1",
+                &[],
+                &std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
+        });
+        let raw_stream = TcpStream::connect(bound).await.unwrap();
+        let ch = SecureTcpChannel::connect_with_config(
+            raw_stream,
+            "k",
+            "coordinator",
+            &[],
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .unwrap();
+        let _ = srv_handle.await;
+        let mut client_loopback = make_test_client(
+            vec![bound],
+            vec!["worker-1".to_string()],
+            Arc::new(ClusterKeyState::new("k")),
+        );
+        client_loopback.transport = Some(PipelineTransport::Tcp(
+            aeromesh_core::TcpPipelineTransport::new(ch),
+        ));
+        client_loopback.last_rtt_ms = Some(0.25);
+
+        let separate_state = Arc::new(crate::server::AppState {
+            coordinator: Mutex::new(client_loopback),
+            model_name: Mutex::new("mock.gguf".to_string()),
+            cluster_meta: std::sync::RwLock::new(crate::server::ClusterMeta {
+                model_path: "mock.gguf".to_string(),
+                local_layer_start: 0,
+                local_layer_end: 15,
+                total_layers: 32,
+                hidden_dim: 4,
+                workers: vec![bound.to_string()],
+                attached_worker: false,
+            }),
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            key_state: ks,
+            supervisor_control_token: String::new(),
+        });
+        let sep_json =
+            crate::server::handle_cluster_status(axum::extract::State(separate_state.clone()))
+                .await
+                .0;
+        assert_eq!(sep_json["transport"], "Authenticated TCP (loopback)");
+        assert_eq!(sep_json["connected"], true);
+        assert_eq!(sep_json["cluster_status"], "ONLINE");
+
+        // 3. Disconnected separate loopback worker reports disconnected.
+        separate_state.coordinator.lock().await.transport = None;
+        let disc_json = crate::server::handle_cluster_status(axum::extract::State(separate_state))
+            .await
+            .0;
+        assert_eq!(disc_json["transport"], "Worker Disconnected");
+        assert_eq!(disc_json["connected"], false);
+        assert_eq!(disc_json["cluster_status"], "WORKER_DISCONNECTED");
     }
 }

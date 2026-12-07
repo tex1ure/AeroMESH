@@ -36,7 +36,6 @@ dependencies = [
  "bytes",
  "getrandom 0.2.17",
  "hex",
- "memmap2",
  "serde",
  "serde_json",
  "sha2",

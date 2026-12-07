@@ -173,11 +173,13 @@ cd AeroMESH
 # or: .\start.ps1
 ```
 
-To test a full 2-stage pipeline on a single PC via zero-copy shared memory:
+To test a full 2-stage pipeline on a single PC via the in-process local mesh (no network hop or shared-memory ring file):
 
 ```powershell
 .\start.ps1 all -Model "models/test.gguf"
 ```
+
+If you launch the coordinator and a loopback worker as separate processes instead of `.\start.ps1 all`, upgrade both binaries together and configure matching paired credentials (`AEROMESH_WORKER_SECRET` / cluster pairing) because separate loopback workers connect over mutually authenticated TCP.
 
 ---
 

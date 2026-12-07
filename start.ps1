@@ -939,7 +939,7 @@ if ($Role -eq "all") {
     Write-Host "[+] Launching full local mesh (worker + coordinator + web UI)..." -ForegroundColor Cyan
     Write-Host "  Model:       $modelName" -ForegroundColor Gray
     Write-Host "  Coordinator: $coordUrl" -ForegroundColor Green
-    Write-Host "  Worker:      127.0.0.1:$($script:DefaultWorkerPort) (in-process, shared memory)" -ForegroundColor Yellow
+    Write-Host "  Worker:      127.0.0.1:$($script:DefaultWorkerPort) (in-process local mesh)" -ForegroundColor Yellow
     Write-Host ""
 
     if (-not $exe) {
@@ -947,9 +947,11 @@ if ($Role -eq "all") {
         exit 1
     }
 
-    # `start --role all` spawns the stage-2 worker in-process and connects over
-    # the shared-memory ring buffer. The previous implementation launched stock
-    # llama.cpp (ggml-rpc-server + llama-server) instead, which does not expose
+    # `start --role all` attaches the stage-2 worker in-process for direct typed
+    # activation handoff (no loopback socket or shared-memory ring file). Separately
+    # launched local coordinator and worker processes communicate over authenticated
+    # loopback TCP with matching paired credentials. The previous implementation launched
+    # stock llama.cpp (ggml-rpc-server + llama-server) instead, which does not expose
     # /api/cluster/status, /api/model/switch or /api/chat/abort at all.
     $allArgs = @("start", "--role", "all", "--model", "$detectedModel", "--port", "$apiPort") + $layerArgs
     $coordProc = Start-Process -FilePath $exe -ArgumentList $allArgs -PassThru -NoNewWindow

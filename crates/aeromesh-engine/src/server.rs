@@ -468,6 +468,10 @@ pub struct ClusterMeta {
     pub total_layers: usize,
     pub hidden_dim: usize,
     pub workers: Vec<String>,
+    /// True when the coordinator owns an in-process Stage 2 worker. Captured in
+    /// the same snapshot as the rest of the cluster metadata so status labels
+    /// remain stable while generation holds the coordinator lock.
+    pub attached_worker: bool,
 }
 
 pub struct AppState {
@@ -505,6 +509,7 @@ impl PipelineHttpServer {
                 .iter()
                 .map(|w| w.to_string())
                 .collect(),
+            attached_worker: coordinator.local_worker.is_some(),
         };
 
         let abort_flag = coordinator.abort_flag.clone();
@@ -780,6 +785,7 @@ async fn handle_switch_model(
         meta.total_layers = coord.total_layers;
         meta.hidden_dim = coord.hidden_dim;
         meta.workers = coord.worker_addrs.iter().map(|w| w.to_string()).collect();
+        meta.attached_worker = coord.local_worker.is_some();
     }
 
     let actual_name = model_path
@@ -801,7 +807,10 @@ async fn handle_switch_model(
 async fn handle_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut model_list = Vec::new();
     let current_model = state.model_name.lock().await.clone();
-    let ready = state.coordinator.try_lock().map_or(true, |coord| coord.is_ready());
+    let ready = state
+        .coordinator
+        .try_lock()
+        .map_or(true, |coord| coord.is_ready());
 
     // Check configured models directories (%LOCALAPPDATA%\AeroMesh\models, ./models, etc.)
     let mut seen = std::collections::HashSet::new();
@@ -849,7 +858,9 @@ async fn handle_models(State(state): State<Arc<AppState>>) -> Json<serde_json::V
     }))
 }
 
-async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+pub(crate) async fn handle_cluster_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<serde_json::Value> {
     let is_busy = state.coordinator.try_lock().is_err();
     let state_str = if is_busy {
         "online_generating"
@@ -864,16 +875,17 @@ async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde
     };
 
     let has_workers = !meta.workers.is_empty();
-    let (is_connected, is_shm_transport, measured_rtt_ms) = if has_workers {
+    let is_attached = meta.attached_worker;
+    let (is_connected, measured_rtt_ms) = if is_attached {
+        (true, Some(0.0))
+    } else if has_workers {
         if let Ok(coord) = state.coordinator.try_lock() {
-            let connected = coord.transport.is_some();
-            let shm = coord.transport.as_ref().is_some_and(|t| t.is_shm());
-            (connected, shm, coord.last_rtt_ms)
+            (coord.transport.is_some(), coord.last_rtt_ms)
         } else {
-            (true, false, None)
+            (true, None)
         }
     } else {
-        (true, false, Some(0.0))
+        (true, Some(0.0))
     };
 
     let primary_worker_ip = meta
@@ -890,7 +902,9 @@ async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde
         _ => false,
     };
 
-    let (transport, link_badge, is_direct_wireguard) = if !has_workers {
+    let (transport, link_badge, is_direct_wireguard) = if is_attached {
+        ("In-process local worker", "In-Process Local Mesh", false)
+    } else if !has_workers {
         (
             "Local Single-Node GPU/CPU Execution",
             "Standalone Node",
@@ -898,10 +912,10 @@ async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde
         )
     } else if !is_connected {
         ("Worker Disconnected", "Worker Offline", false)
-    } else if is_shm_transport || is_loopback_worker {
+    } else if is_loopback_worker {
         (
-            "Intra-Host Shared Memory (SHM)",
-            "SHM Ring Buffer (Loopback)",
+            "Authenticated TCP (loopback)",
+            "Authenticated Loopback TCP",
             false,
         )
     } else if is_tailscale_worker {
@@ -929,20 +943,25 @@ async fn handle_cluster_status(State(state): State<Arc<AppState>>) -> Json<serde
     } else {
         0.0
     };
-    let per_token_kb = (meta.hidden_dim as f64 * bytes_per_elem + extra_overhead + 44.0) / 1024.0;
+    let per_token_kb = if is_attached || !has_workers {
+        0.0
+    } else {
+        (meta.hidden_dim as f64 * bytes_per_elem + extra_overhead + 44.0) / 1024.0
+    };
 
-    let cluster_status = if !has_workers {
-        "STANDALONE"
-    } else if is_connected {
+    let cluster_status = if is_attached || (has_workers && is_connected) {
         "ONLINE"
+    } else if !has_workers {
+        "STANDALONE"
     } else {
         "WORKER_DISCONNECTED"
     };
 
     Json(serde_json::json!({
-        "state": if !is_connected && has_workers { "worker_unreachable" } else { state_str },
+        "state": if !is_attached && !is_connected && has_workers { "worker_unreachable" } else { state_str },
         "status": "ok",
         "connected": is_connected,
+        "attached_worker": is_attached,
         "cluster_status": cluster_status,
         "active_model": current_model,
         "transport": transport,
@@ -1359,6 +1378,7 @@ async fn handle_chat_completions(
                         meta.total_layers = coord.total_layers;
                         meta.hidden_dim = coord.hidden_dim;
                         meta.workers = coord.worker_addrs.iter().map(|w| w.to_string()).collect();
+                        meta.attached_worker = coord.local_worker.is_some();
                     }
                 }
             }
