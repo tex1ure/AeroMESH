@@ -1,5 +1,6 @@
 pub mod cache_prime;
 pub mod gguf;
+mod gguf_reader;
 pub mod gguf_slicer;
 pub mod job_object;
 pub mod llama_ffi;

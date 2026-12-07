@@ -1,9 +1,10 @@
+use crate::gguf_reader::{checked_tensor_range, kv_u32, kv_u64, GgufReader};
 use crate::slice_loader::LayerSliceConfig;
 use anyhow::{bail, ensure, Context, Result};
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{LittleEndian, WriteBytesExt};
 use memmap2::Mmap;
 use std::fs::File;
-use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use tracing::info;
 
@@ -287,55 +288,52 @@ fn slice_gguf_stage_impl<P: AsRef<Path>, Q: AsRef<Path>>(
     let file = File::open(src_path)
         .with_context(|| format!("Failed to open source GGUF at {:?}", src_path))?;
     let mmap = unsafe { Mmap::map(&file)? };
-    let mut cursor = Cursor::new(&mmap[..]);
-
-    let mut magic = [0u8; 4];
-    cursor.read_exact(&mut magic)?;
-    ensure!(magic == GGUF_MAGIC, "Invalid GGUF magic bytes");
-
-    let version = cursor.read_u32::<LittleEndian>()?;
-    ensure!(
-        version == 2 || version == 3,
-        "Unsupported GGUF version: {}",
-        version
-    );
-
-    let tensor_count = cursor.read_u64::<LittleEndian>()? as usize;
-    let kv_count = cursor.read_u64::<LittleEndian>()? as usize;
+    let mut reader = GgufReader::new(&mmap[..])?;
+    let header = reader.header();
+    let version = header.version;
 
     let mut total_layers = 0usize;
     let mut alignment = DEFAULT_ALIGNMENT;
 
-    // Parse all raw KV metadata
-    let mut raw_kvs = Vec::with_capacity(kv_count);
-    for _ in 0..kv_count {
-        let key = read_gguf_string(&mut cursor)?;
-        let val_type = cursor.read_u32::<LittleEndian>()?;
-        let start_pos = cursor.position();
-        skip_gguf_val(&mut cursor, val_type)?;
-        let end_pos = cursor.position();
-        let val_bytes = mmap[start_pos as usize..end_pos as usize].to_vec();
-
-        if key == "general.alignment" {
-            if val_type == 4 && val_bytes.len() >= 4 {
-                alignment = (&val_bytes[..4]).read_u32::<LittleEndian>()? as u64;
-            } else if val_type == 10 && val_bytes.len() >= 8 {
-                alignment = (&val_bytes[..8]).read_u64::<LittleEndian>()?;
+    let kv_capacity =
+        usize::try_from(header.kv_count).context("GGUF metadata count does not fit usize")?;
+    reader.charge_metadata(
+        kv_capacity.saturating_mul(
+            std::mem::size_of::<String>()
+                + std::mem::size_of::<u32>()
+                + std::mem::size_of::<&[u8]>(),
+        ),
+        "raw KV table",
+    )?;
+    let mut raw_kvs = Vec::new();
+    raw_kvs
+        .try_reserve_exact(kv_capacity)
+        .context("Failed to reserve GGUF metadata table")?;
+    for _ in 0..header.kv_count {
+        let kv = reader.next_kv()?;
+        if kv.key == "general.alignment" {
+            if kv.val_type == 4 {
+                alignment = kv_u32(kv.value)? as u64;
+            } else if kv.val_type == 10 {
+                alignment = kv_u64(kv.value)?;
             }
-        } else if key.ends_with(".block_count") {
-            if val_type == 4 && val_bytes.len() >= 4 {
-                total_layers = (&val_bytes[..4]).read_u32::<LittleEndian>()? as usize;
-            } else if val_type == 10 && val_bytes.len() >= 8 {
-                total_layers = (&val_bytes[..8]).read_u64::<LittleEndian>()? as usize;
+        } else if kv.key.ends_with(".block_count") {
+            if kv.val_type == 4 {
+                total_layers = usize::try_from(kv_u32(kv.value)?)
+                    .context("GGUF block_count does not fit usize")?;
+            } else if kv.val_type == 10 {
+                total_layers = usize::try_from(kv_u64(kv.value)?)
+                    .context("GGUF block_count does not fit usize")?;
             }
         }
 
         raw_kvs.push(RawKvEntry {
-            key,
-            val_type,
-            val_bytes,
+            key: kv.key,
+            val_type: kv.val_type,
+            val_bytes: kv.value,
         });
     }
+    reader.finish_kv_table()?;
 
     ensure!(
         slice.layer_end < total_layers,
@@ -344,37 +342,41 @@ fn slice_gguf_stage_impl<P: AsRef<Path>, Q: AsRef<Path>>(
         total_layers
     );
 
-    // Parse Tensor Info Table
-    let mut tensors = Vec::with_capacity(tensor_count);
-    for _ in 0..tensor_count {
-        let name = read_gguf_string(&mut cursor)?;
-        let n_dims = cursor.read_u32::<LittleEndian>()? as usize;
-        let mut dimensions = Vec::with_capacity(n_dims);
-        let mut element_count: u64 = 1;
-        for _ in 0..n_dims {
-            let d = cursor.read_u64::<LittleEndian>()?;
-            dimensions.push(d);
-            element_count = element_count.saturating_mul(d);
-        }
-        let ggml_type = cursor.read_u32::<LittleEndian>()?;
-        let offset = cursor.read_u64::<LittleEndian>()?;
-
-        let size_bytes = ggml_tensor_size_bytes(ggml_type, element_count);
-        let layer_index = extract_layer_index(&name);
-
+    let tensor_capacity =
+        usize::try_from(header.tensor_count).context("GGUF tensor count does not fit usize")?;
+    reader.charge_metadata(
+        tensor_capacity.saturating_mul(std::mem::size_of::<SourceTensor>()),
+        "source tensor table",
+    )?;
+    let mut tensors = Vec::new();
+    tensors
+        .try_reserve_exact(tensor_capacity)
+        .context("Failed to reserve GGUF source tensor table")?;
+    for _ in 0..tensor_capacity {
+        let meta = reader.next_tensor()?;
+        let layer_index = extract_layer_index(&meta.name);
         tensors.push(SourceTensor {
-            name,
-            dimensions,
-            ggml_type,
-            offset,
-            size_bytes,
+            name: meta.name,
+            dimensions: meta.dimensions,
+            ggml_type: meta.ggml_type,
+            offset: meta.offset,
+            size_bytes: meta.size_bytes,
             layer_index,
         });
     }
 
-    let header_end = cursor.position();
-    let pad = (alignment - (header_end % alignment)) % alignment;
-    let data_section_offset = header_end + pad;
+    let data_section_offset = reader.finish_metadata(alignment)?;
+    drop(reader);
+
+    for tensor in &tensors {
+        checked_tensor_range(
+            mmap.len(),
+            data_section_offset,
+            tensor.offset,
+            tensor.size_bytes,
+        )
+        .with_context(|| format!("Invalid file range for GGUF tensor '{}'", tensor.name))?;
+    }
 
     write_stage_gguf(
         &stage_path,
@@ -486,39 +488,24 @@ pub fn slice_gguf_for_pipeline<P: AsRef<Path>, Q: AsRef<Path>>(
     let file = File::open(src_path)
         .with_context(|| format!("Failed to open source GGUF at {:?}", src_path))?;
     let mmap = unsafe { Mmap::map(&file)? };
-    let mut cursor = Cursor::new(&mmap[..]);
-
-    let mut magic = [0u8; 4];
-    cursor.read_exact(&mut magic)?;
-    ensure!(magic == GGUF_MAGIC, "Invalid GGUF magic bytes");
-
-    let version = cursor.read_u32::<LittleEndian>()?;
-    ensure!(
-        version == 2 || version == 3,
-        "Unsupported GGUF version: {}",
-        version
-    );
-
-    let _tensor_count = cursor.read_u64::<LittleEndian>()?;
-    let kv_count = cursor.read_u64::<LittleEndian>()? as usize;
+    let mut reader = GgufReader::new(&mmap[..])?;
+    let header = reader.header();
 
     let mut total_layers = 0usize;
-    for _ in 0..kv_count {
-        let key = read_gguf_string(&mut cursor)?;
-        let val_type = cursor.read_u32::<LittleEndian>()?;
-        let start_pos = cursor.position();
-        skip_gguf_val(&mut cursor, val_type)?;
-        let end_pos = cursor.position();
-        let val_bytes = &mmap[start_pos as usize..end_pos as usize];
-
-        if key.ends_with(".block_count") {
-            if val_type == 4 && val_bytes.len() >= 4 {
-                total_layers = (&val_bytes[..4]).read_u32::<LittleEndian>()? as usize;
-            } else if val_type == 10 && val_bytes.len() >= 8 {
-                total_layers = (&val_bytes[..8]).read_u64::<LittleEndian>()? as usize;
+    for _ in 0..header.kv_count {
+        let kv = reader.next_kv()?;
+        if kv.key.ends_with(".block_count") {
+            if kv.val_type == 4 {
+                total_layers = usize::try_from(kv_u32(kv.value)?)
+                    .context("GGUF block_count does not fit usize")?;
+            } else if kv.val_type == 10 {
+                total_layers = usize::try_from(kv_u64(kv.value)?)
+                    .context("GGUF block_count does not fit usize")?;
             }
         }
     }
+    reader.finish_kv_table()?;
+    drop(reader);
 
     ensure!(
         total_layers > 0,
@@ -539,10 +526,10 @@ pub fn slice_gguf_for_pipeline<P: AsRef<Path>, Q: AsRef<Path>>(
 }
 
 #[derive(Clone)]
-struct RawKvEntry {
+struct RawKvEntry<'a> {
     key: String,
     val_type: u32,
-    val_bytes: Vec<u8>,
+    val_bytes: &'a [u8],
 }
 
 struct SourceTensor {
@@ -569,7 +556,7 @@ fn write_stage_gguf(
     version: u32,
     alignment: u64,
     src_data_offset: u64,
-    raw_kvs: &[RawKvEntry],
+    raw_kvs: &[RawKvEntry<'_>],
     tensors: &[SourceTensor],
     src_mmap: &Mmap,
     layer_start: usize,
@@ -577,7 +564,15 @@ fn write_stage_gguf(
     stage_index: usize,
     total_stages: usize,
 ) -> Result<()> {
-    let block_count = layer_end - layer_start + 1;
+    ensure!(
+        alignment > 0 && alignment.is_power_of_two(),
+        "GGUF alignment {} must be a non-zero power of two",
+        alignment
+    );
+    let block_count = layer_end
+        .checked_sub(layer_start)
+        .and_then(|n| n.checked_add(1))
+        .context("Invalid stage layer range")?;
     let is_final_stage = stage_index == total_stages - 1;
     let mut selected_tensors: Vec<SlicedTensor> = Vec::new();
 
@@ -663,9 +658,13 @@ fn write_stage_gguf(
 
     for t in &selected_tensors {
         let pad = (alignment - (current_offset % alignment)) % alignment;
-        current_offset += pad;
+        current_offset = current_offset
+            .checked_add(pad)
+            .context("GGUF output tensor offset overflow")?;
         aligned_offsets.push(current_offset);
-        current_offset += t.size_bytes;
+        current_offset = current_offset
+            .checked_add(t.size_bytes)
+            .context("GGUF output tensor size overflow")?;
     }
 
     // Write Tensor Info Table with exact computed offsets
@@ -694,8 +693,16 @@ fn write_stage_gguf(
 
     // 4. Write Tensor Binary Payloads
     for (i, t) in selected_tensors.iter().enumerate() {
-        let target_pos = data_section_start + aligned_offsets[i];
+        let target_pos = data_section_start
+            .checked_add(aligned_offsets[i])
+            .context("GGUF output tensor offset overflow")?;
         let current_pos = writer.stream_position()?;
+        ensure!(
+            target_pos >= current_pos,
+            "GGUF output tensor offset moved backwards ({} < {})",
+            target_pos,
+            current_pos
+        );
         if target_pos > current_pos {
             let padding_needed = (target_pos - current_pos) as usize;
             ensure!(
@@ -751,13 +758,10 @@ fn write_stage_gguf(
                 );
             }
         } else {
-            let src_start = (src_data_offset + t.src_offset) as usize;
-            let src_end = src_start + t.size_bytes as usize;
-            ensure!(
-                src_end <= src_mmap.len(),
-                "Source tensor offset exceeds mmap length"
-            );
-            writer.write_all(&src_mmap[src_start..src_end])?;
+            let range =
+                checked_tensor_range(src_mmap.len(), src_data_offset, t.src_offset, t.size_bytes)
+                    .with_context(|| format!("Invalid source range for GGUF tensor '{}'", t.name))?;
+            writer.write_all(&src_mmap[range])?;
         }
     }
 
@@ -768,57 +772,6 @@ fn write_stage_gguf(
 fn write_gguf_string<W: Write>(writer: &mut W, s: &str) -> Result<()> {
     writer.write_u64::<LittleEndian>(s.len() as u64)?;
     writer.write_all(s.as_bytes())?;
-    Ok(())
-}
-
-fn read_gguf_string<R: Read>(reader: &mut R) -> Result<String> {
-    let len = reader.read_u64::<LittleEndian>()? as usize;
-    ensure!(
-        len <= 64 * 1024,
-        "GGUF string length ({}) exceeds 64KB safety limit",
-        len
-    );
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).to_string())
-}
-
-fn skip_gguf_val<R: Read + Seek>(reader: &mut R, val_type: u32) -> Result<()> {
-    match val_type {
-        0 | 1 | 7 => {
-            reader.seek(SeekFrom::Current(1))?;
-        }
-        2 | 3 => {
-            reader.seek(SeekFrom::Current(2))?;
-        }
-        4..=6 => {
-            reader.seek(SeekFrom::Current(4))?;
-        }
-        8 => {
-            let len = reader.read_u64::<LittleEndian>()?;
-            ensure!(
-                len <= (i64::MAX as u64),
-                "GGUF string length exceeds seek bounds"
-            );
-            reader.seek(SeekFrom::Current(len as i64))?;
-        }
-        9 => {
-            let elem_type = reader.read_u32::<LittleEndian>()?;
-            let count = reader.read_u64::<LittleEndian>()?;
-            ensure!(
-                count <= 1_000_000,
-                "GGUF array count ({}) exceeds maximum safe limit",
-                count
-            );
-            for _ in 0..count {
-                skip_gguf_val(reader, elem_type)?;
-            }
-        }
-        10..=12 => {
-            reader.seek(SeekFrom::Current(8))?;
-        }
-        _ => bail!("Unknown GGUF val_type: {}", val_type),
-    }
     Ok(())
 }
 
@@ -850,8 +803,12 @@ fn reindex_tensor_name(name: &str, old_idx: usize, new_idx: usize) -> String {
     name.to_string()
 }
 
-pub fn ggml_tensor_size_bytes(ggml_type: u32, element_count: u64) -> u64 {
-    let (blck_size, type_size): (u64, u64) = match ggml_type {
+/// Returns the GGML type's `(block_width, encoded_block_bytes)` layout.
+///
+/// Unknown type ids are rejected rather than guessed, so a corrupt tensor table
+/// cannot silently inherit an unrelated layout.
+pub(crate) fn ggml_type_layout(ggml_type: u32) -> Result<(u64, u64)> {
+    let layout = match ggml_type {
         0 => (1, 4),      // F32
         1 => (1, 2),      // F16
         2 => (32, 18),    // Q4_0
@@ -885,13 +842,60 @@ pub fn ggml_tensor_size_bytes(ggml_type: u32, element_count: u64) -> u64 {
         40 => (32, 18),   // NVFP4
         41 => (32, 6),    // Q1_0
         42 => (32, 10),   // Q2_0
-        _ => (1, 2),
+        _ => bail!("Unsupported GGML tensor type: {}", ggml_type),
     };
+    Ok(layout)
+}
 
-    if blck_size == 1 {
-        element_count * type_size
+/// Computes an encoded tensor size from a validated shape.
+///
+/// Quantized types require the innermost dimension to be a whole number of
+/// blocks; a shape that does not satisfy the layout is rejected.
+pub(crate) fn ggml_tensor_size_bytes_checked(ggml_type: u32, dimensions: &[u64]) -> Result<u64> {
+    let (block_width, type_size) = ggml_type_layout(ggml_type)?;
+    ensure!(
+        !dimensions.is_empty(),
+        "GGUF tensor must declare at least one dimension"
+    );
+    if block_width > 1 {
+        ensure!(
+            dimensions[0] % block_width == 0,
+            "GGUF tensor row width {} is not a multiple of block width {} for GGML type {}",
+            dimensions[0],
+            block_width,
+            ggml_type
+        );
+    }
+
+    let mut element_count = 1u64;
+    for dim in dimensions {
+        ensure!(*dim > 0, "GGUF tensor dimensions must be non-zero");
+        element_count = element_count
+            .checked_mul(*dim)
+            .context("GGUF tensor shape product overflow")?;
+    }
+
+    let blocks = if block_width == 1 {
+        element_count
     } else {
-        element_count.div_ceil(blck_size) * type_size
+        element_count.div_ceil(block_width)
+    };
+    blocks
+        .checked_mul(type_size)
+        .context("GGUF tensor encoded size overflow")
+}
+
+/// Compatibility helper for callers that only need an approximate size.
+///
+/// New parsing code uses [`ggml_tensor_size_bytes_checked`], which rejects
+/// unknown types and misaligned quantized rows.
+pub fn ggml_tensor_size_bytes(ggml_type: u32, element_count: u64) -> u64 {
+    match ggml_type_layout(ggml_type) {
+        Ok((1, type_size)) => element_count.saturating_mul(type_size),
+        Ok((block_width, type_size)) => element_count
+            .div_ceil(block_width)
+            .saturating_mul(type_size),
+        Err(_) => 0,
     }
 }
 
@@ -952,68 +956,78 @@ impl InPlaceStageGuard {
         let file = File::open(model_path)
             .with_context(|| format!("Failed to open source GGUF at {:?}", model_path))?;
         let mmap = unsafe { Mmap::map(&file)? };
-        let mut cursor = Cursor::new(&mmap[..]);
-
-        let mut magic = [0u8; 4];
-        cursor.read_exact(&mut magic)?;
-        ensure!(magic == GGUF_MAGIC, "Invalid GGUF magic bytes");
-
-        let version = cursor.read_u32::<LittleEndian>()?;
-        let tensor_count = cursor.read_u64::<LittleEndian>()? as usize;
-        let kv_count = cursor.read_u64::<LittleEndian>()? as usize;
+        let mut reader = GgufReader::new(&mmap[..])?;
+        let header = reader.header();
+        let version = header.version;
 
         let mut alignment = DEFAULT_ALIGNMENT;
-        let mut raw_kvs = Vec::with_capacity(kv_count);
-        for _ in 0..kv_count {
-            let key = read_gguf_string(&mut cursor)?;
-            let val_type = cursor.read_u32::<LittleEndian>()?;
-            let start_pos = cursor.position();
-            skip_gguf_val(&mut cursor, val_type)?;
-            let end_pos = cursor.position();
-            let val_bytes = mmap[start_pos as usize..end_pos as usize].to_vec();
-            if key == "general.alignment" {
-                if val_type == 4 && val_bytes.len() >= 4 {
-                    alignment = (&val_bytes[..4]).read_u32::<LittleEndian>()? as u64;
-                } else if val_type == 10 && val_bytes.len() >= 8 {
-                    alignment = (&val_bytes[..8]).read_u64::<LittleEndian>()?;
+        let kv_capacity =
+            usize::try_from(header.kv_count).context("GGUF metadata count does not fit usize")?;
+        reader.charge_metadata(
+            kv_capacity.saturating_mul(
+                std::mem::size_of::<String>()
+                    + std::mem::size_of::<u32>()
+                    + std::mem::size_of::<&[u8]>(),
+            ),
+            "raw KV table",
+        )?;
+        let mut raw_kvs = Vec::new();
+        raw_kvs
+            .try_reserve_exact(kv_capacity)
+            .context("Failed to reserve GGUF metadata table")?;
+        for _ in 0..header.kv_count {
+            let kv = reader.next_kv()?;
+            if kv.key == "general.alignment" {
+                if kv.val_type == 4 {
+                    alignment = kv_u32(kv.value)? as u64;
+                } else if kv.val_type == 10 {
+                    alignment = kv_u64(kv.value)?;
                 }
             }
             raw_kvs.push(RawKvEntry {
-                key,
-                val_type,
-                val_bytes,
+                key: kv.key,
+                val_type: kv.val_type,
+                val_bytes: kv.value,
             });
         }
+        reader.finish_kv_table()?;
 
-        let mut tensors = Vec::with_capacity(tensor_count);
-        for _ in 0..tensor_count {
-            let name = read_gguf_string(&mut cursor)?;
-            let n_dims = cursor.read_u32::<LittleEndian>()? as usize;
-            let mut dimensions = Vec::with_capacity(n_dims);
-            let mut element_count: u64 = 1;
-            for _ in 0..n_dims {
-                let d = cursor.read_u64::<LittleEndian>()?;
-                dimensions.push(d);
-                element_count = element_count.saturating_mul(d);
-            }
-            let ggml_type = cursor.read_u32::<LittleEndian>()?;
-            let offset = cursor.read_u64::<LittleEndian>()?;
-            let size_bytes = ggml_tensor_size_bytes(ggml_type, element_count);
-            let layer_index =
-                extract_layer_index(&name).or_else(|| extract_diffusion_layer_index(&name));
+        let tensor_capacity =
+            usize::try_from(header.tensor_count).context("GGUF tensor count does not fit usize")?;
+        reader.charge_metadata(
+            tensor_capacity.saturating_mul(std::mem::size_of::<SourceTensor>()),
+            "source tensor table",
+        )?;
+        let mut tensors = Vec::new();
+        tensors
+            .try_reserve_exact(tensor_capacity)
+            .context("Failed to reserve GGUF source tensor table")?;
+        for _ in 0..tensor_capacity {
+            let meta = reader.next_tensor()?;
+            let layer_index = extract_layer_index(&meta.name)
+                .or_else(|| extract_diffusion_layer_index(&meta.name));
             tensors.push(SourceTensor {
-                name,
-                dimensions,
-                ggml_type,
-                offset,
-                size_bytes,
+                name: meta.name,
+                dimensions: meta.dimensions,
+                ggml_type: meta.ggml_type,
+                offset: meta.offset,
+                size_bytes: meta.size_bytes,
                 layer_index,
             });
         }
 
-        let header_end = cursor.position();
-        let pad = (alignment - (header_end % alignment)) % alignment;
-        let data_section_offset = header_end + pad;
+        let data_section_offset = reader.finish_metadata(alignment)?;
+        drop(reader);
+
+        for tensor in &tensors {
+            checked_tensor_range(
+                mmap.len(),
+                data_section_offset,
+                tensor.offset,
+                tensor.size_bytes,
+            )
+            .with_context(|| format!("Invalid file range for GGUF tensor '{}'", tensor.name))?;
+        }
 
         let stage_idx = if slice.is_last_stage { 1 } else { 0 };
         write_stage_gguf(
@@ -1063,6 +1077,8 @@ impl Drop for InPlaceStageGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf_reader::test_support::{kv_string_value, quantized_model, GgufBuilder};
+    use byteorder::ReadBytesExt;
 
     fn create_synthetic_gguf(path: &Path) -> Result<()> {
         let file = File::create(path)?;
@@ -1628,5 +1644,94 @@ mod tests {
         assert_eq!(split_from_stage_name("DS_split1_stage2.gguf"), Some(1));
         assert_eq!(split_from_stage_name("DS_stage1.gguf"), None);
         assert_eq!(split_from_stage_name("DS.gguf"), None);
+    }
+
+    #[test]
+    fn test_gguf_metadata_bounds_slicer_preserves_quantized_bytes_and_kv() {
+        let dir = unique_temp_dir("bounds_roundtrip");
+        let src = dir.join("quantized.gguf");
+        quantized_model(3).write_to(&src).unwrap();
+        let out = dir.join("slices");
+
+        let source = crate::slice_loader::GgufSliceLoader::open(&src).unwrap();
+        let layer0 = source
+            .get_tensor_bytes("blk.0.attn_q.weight")
+            .unwrap()
+            .to_vec();
+        let layer1 = source
+            .get_tensor_bytes("blk.1.attn_q.weight")
+            .unwrap()
+            .to_vec();
+
+        let (stage1_path, stage2_path) =
+            slice_gguf_for_pipeline(&src, &out, 1).expect("valid quantized model must slice");
+
+        let stage1 = crate::slice_loader::GgufSliceLoader::open(&stage1_path).unwrap();
+        assert_eq!(
+            stage1.get_tensor_bytes("blk.0.attn_q.weight").unwrap(),
+            &layer0[..]
+        );
+        let stage1_bytes = std::fs::read(&stage1_path).unwrap();
+        assert_eq!(
+            kv_string_value(&stage1_bytes, "general.name")
+                .unwrap()
+                .as_deref(),
+            Some("bounds-fixture")
+        );
+
+        let stage2 = crate::slice_loader::GgufSliceLoader::open(&stage2_path).unwrap();
+        let reindexed = stage2
+            .get_tensor_bytes("blk.0.attn_q.weight")
+            .expect("stage 2 reindexes layer 1 to zero");
+        assert_eq!(reindexed, &layer1[..]);
+        let stage2_bytes = std::fs::read(&stage2_path).unwrap();
+        assert_eq!(
+            kv_string_value(&stage2_bytes, "general.name")
+                .unwrap()
+                .as_deref(),
+            Some("bounds-fixture")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gguf_metadata_bounds_slicer_rejects_invalid_source_without_stage_output() {
+        for (tag, builder) in [
+            ("range", {
+                let mut b = GgufBuilder::new(3);
+                b.kv_u32("general.alignment", 32);
+                b.kv_u32("llama.block_count", 2);
+                b.tensor("blk.0.attn_q.weight", &[4, 4], 0, 4096);
+                b.data(&[0u8; 64]);
+                b
+            }),
+            ("alignment", {
+                let mut b = GgufBuilder::new(3);
+                b.kv_u32("general.alignment", 0);
+                b.kv_u32("llama.block_count", 2);
+                b
+            }),
+        ] {
+            let dir = unique_temp_dir(&format!("bounds_invalid_{tag}"));
+            let src = dir.join("invalid.gguf");
+            builder.write_to(&src).unwrap();
+            let out = dir.join("slices");
+            let slice = LayerSliceConfig::new(0, 0, 2).unwrap();
+
+            let result = slice_gguf_stage_to_disk(&src, &out, &slice, 0, 2);
+            assert!(result.is_err(), "{tag} source must fail to slice");
+
+            let stage_files = std::fs::read_dir(&out)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.path().extension().and_then(|ext| ext.to_str()) == Some("gguf")
+                })
+                .count();
+            assert_eq!(stage_files, 0, "{tag} source must not create stage output");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
