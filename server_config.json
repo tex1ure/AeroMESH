@@ -1,0 +1,6 @@
+{
+  "n_ctx": 4096,
+  "ngl": -1,
+  "lan_exposed": false,
+  "bind_host": "127.0.0.1"
+}

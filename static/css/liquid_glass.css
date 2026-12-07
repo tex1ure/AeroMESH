@@ -81,7 +81,12 @@
   --text-dim: var(--Labels-Tertiary);
   --accent-orange: var(--Colors-KMBlue);
   --accent-mint: var(--Colors-PositiveGreen);
-  --accent-cyan: var(--Colors-KMBlue);
+  /* Semantic Theme Tokens (shared with ui_polish.css & claymorphic.css) */
+  --accent: var(--Colors-KMBlue);
+  --status-ready: #22c55e;
+  --status-loading: #f59e0b;
+  --status-offline: #94a3b8;
+  --status-failed: #ef4444;
 }
 
 /* ==========================================================================
@@ -111,18 +116,6 @@ html, body {
 /* Allow text selection inside chat messages & code blocks */
 .markdown-body, textarea, input, code, pre, .user-bubble, .suggestion-text {
   user-select: text;
-}
-
-/* Subtle ambient topological canvas (toned down to Kimi dark matte) */
-#liquid-canvas {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 0;
-  opacity: 0.10;
 }
 
 #app-container {
@@ -267,9 +260,12 @@ html, body {
   flex: 1;
   background: transparent;
   border: none;
-  outline: none;
   color: var(--Labels-Primary);
   font-size: 13px;
+}
+
+.recessed-search input:focus {
+  outline: none;
 }
 
 .recessed-search input::placeholder {
@@ -1088,13 +1084,16 @@ html, body {
   max-height: 220px;
   background: transparent;
   border: none;
-  outline: none;
   resize: none;
   color: var(--Labels-Primary);
   font-family: inherit;
   font-size: 15px;
   line-height: 24px;
   padding: 0;
+}
+
+.textarea-row textarea:focus {
+  outline: none;
 }
 
 .textarea-row textarea::placeholder {
@@ -1637,11 +1636,13 @@ html, body {
   border-radius: var(--radius-sm);
   color: var(--Labels-Primary);
   font-size: 13.5px;
-  outline: none;
   transition: border-color 0.15s ease;
 }
 
+.mh-text-input:focus-visible,
 .mh-text-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
   border-color: var(--Colors-KMBlue);
 }
 
@@ -2203,11 +2204,13 @@ html, body {
   border-radius: var(--radius-sm);
   color: var(--Labels-Primary);
   font-size: 13px;
-  outline: none;
   transition: border-color 0.15s ease;
 }
 
+.mh-input:focus-visible,
 .mh-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
   border-color: var(--Colors-KMBlue);
 }
 
@@ -2933,7 +2936,11 @@ html, body {
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
-  outline: none;
+}
+
+.mh-fit-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .mh-fit-select option {

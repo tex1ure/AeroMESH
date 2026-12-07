@@ -59,6 +59,9 @@
     fitPlan: null,
     fitLoading: false,
     fitRequestSeq: 0,
+    sort: { key: 'name', dir: 'asc' },
+    localFilter: '',
+    loadingModelName: null,
   };
 
   const dom = {};
@@ -75,11 +78,22 @@
     dom.hubView = document.getElementById('models-hub-view');
 
     dom.storageSummary = document.getElementById('mh-storage-summary');
+    dom.statusBadge = document.getElementById('mh-status-badge');
+    dom.primaryAddBtn = document.getElementById('mh-primary-add-btn');
+    dom.moreBtn = document.getElementById('mh-more-btn');
+    dom.moreMenu = document.getElementById('mh-more-menu');
+    dom.menuLinkFolder = document.getElementById('mh-menu-link-folder');
+    dom.cleanCacheBtn = document.getElementById('mh-clean-cache-btn');
     dom.tabDiscover = document.getElementById('mh-tab-discover');
     dom.tabLocal = document.getElementById('mh-tab-local');
     dom.installedCount = document.getElementById('mh-installed-count');
     dom.refreshBtn = document.getElementById('mh-refresh-btn');
     dom.feedback = document.getElementById('mh-feedback');
+    dom.localFilterInput = document.getElementById('mh-local-filter-input');
+    dom.installedTableWrap = document.getElementById('mh-installed-table-wrap');
+    dom.installedTable = document.getElementById('mh-installed-table');
+    dom.installedTbody = document.getElementById('mh-installed-tbody');
+    dom.installedEmpty = document.getElementById('mh-installed-empty');
 
     dom.downloadsPanel = document.getElementById('mh-downloads-panel');
     dom.downloadsList = document.getElementById('mh-downloads-list');
@@ -179,7 +193,9 @@
     const navCluster = document.getElementById('nav-tab-cluster');
     const apiView = document.getElementById('dev-api-view');
     const navApi = document.getElementById('nav-tab-api');
+    const chatHeader = document.getElementById('chat-workspace-header');
 
+    if (chatHeader) chatHeader.style.display = isChat ? '' : 'none';
     if (dom.chatViewport) dom.chatViewport.style.display = isChat ? '' : 'none';
     if (dom.composerAnchor) dom.composerAnchor.style.display = isChat ? '' : 'none';
     if (dom.hubView) dom.hubView.style.display = isModels ? 'block' : 'none';
@@ -241,6 +257,10 @@
 
   window.openModelHub = function (subTab) {
     setWorkspaceView('models', subTab || 'discover');
+  };
+
+  window.refreshModelHub = function () {
+    return refreshLibrary();
   };
 
   window.openChatWorkspace = function () {
@@ -1049,16 +1069,143 @@
   }
 
   async function loadModelAndReturnToChat(modelName) {
+    state.loadingModelName = modelName;
+    renderInstalledModels();
+    updateHubHeaderBadge();
     showFeedback(`Loading ${modelName} into AeroMESH…`, 'info');
-    if (typeof window.switchActiveModel === 'function') {
-      const ok = await window.switchActiveModel(modelName);
-      if (ok) {
-        showFeedback(`Loaded ${modelName}. Switching to Chat…`, 'ok');
-        setWorkspaceView('chat');
-      } else {
-        showFeedback(`Could not load ${modelName}. Check that your node role is running.`, 'error');
+    try {
+      if (typeof window.switchActiveModel === 'function') {
+        const ok = await window.switchActiveModel(modelName);
+        if (ok) {
+          showFeedback(`Loaded ${modelName}. Switching to Chat…`, 'ok');
+          setWorkspaceView('chat');
+        } else {
+          showFeedback(`Could not load ${modelName}. Check that your node role is running.`, 'error');
+        }
       }
+    } finally {
+      state.loadingModelName = null;
+      renderInstalledModels();
+      updateHubHeaderBadge();
     }
+  }
+
+  function updateHubHeaderBadge() {
+    if (!window.AeroUI || !dom.statusBadge) return;
+    const activeTransfer = [...state.uploads, ...state.downloads].some(
+      (t) => t.status === 'downloading' || t.status === 'starting' || t.status === 'uploading'
+    );
+    if (state.loadingModelName || activeTransfer) {
+      window.AeroUI.patchStatusBadge(dom.statusBadge, 'loading', {
+        tooltip: state.loadingModelName ? `Loading ${state.loadingModelName}` : 'Transferring model files…',
+      });
+    } else if (state.library) {
+      const cnt = Array.isArray(state.library.models) ? state.library.models.length : 0;
+      window.AeroUI.patchStatusBadge(dom.statusBadge, 'ready', {
+        tooltip: `${cnt} local model(s) indexed`,
+      });
+    } else {
+      window.AeroUI.patchStatusBadge(dom.statusBadge, 'offline', {
+        tooltip: 'Library not loaded yet',
+      });
+    }
+  }
+
+  function formatVramGb(mb) {
+    const val = Number(mb || 0);
+    if (!val) return '—';
+    return val >= 1024 ? `${(val / 1024).toFixed(1)} GB` : `${Math.round(val)} MB`;
+  }
+
+  function getModelStatus(m) {
+    if (state.loadingModelName && state.loadingModelName === m.name) return 'loading';
+    const activeDl = state.downloads.find(
+      (d) => d.filename === m.name && (d.status === 'downloading' || d.status === 'starting')
+    );
+    if (activeDl) return 'loading';
+    return 'ready';
+  }
+
+  function openModelDetailsDrawer(m, triggerEl) {
+    if (!window.AeroUI || !window.AeroUI.drawer || !m) return;
+    const fit = m.kind === 'llm'
+      ? quickFitSummary({ name: m.name, sizeBytes: m.size_bytes, sizeHint: m.size_label })
+      : null;
+    const vramMb = m.vram_est_mb || Math.round((Number(m.size_bytes || 0) / (1024 * 1024)) * 1.15);
+    const planStages = (state.fitPlan && state.selectedFitModel && state.selectedFitModel.name === m.name && Array.isArray(state.fitPlan.stages))
+      ? state.fitPlan.stages
+      : [];
+
+    const layersHtml = planStages.length > 0
+      ? planStages.map((s) => `
+          <div class="aero-event-item">
+            <strong>${esc(s.node_name)}</strong>: Layers ${esc(s.layer_range)} · ${esc(s.vram_used_label || '')} VRAM
+          </div>
+        `).join('')
+      : '<div class="aero-field-hint">Click Plan Split to compute exact multi-node layer ranges.</div>';
+
+    const sectionsHtml = `
+      <div class="aero-drawer-section">
+        <div class="aero-drawer-sec-title">GGUF File &amp; Architecture</div>
+        <div class="aero-kv-list">
+          <span class="aero-kv-key">Full Filename</span><span class="aero-kv-val" style="font-family:monospace;">${esc(m.name)}</span>
+          <span class="aero-kv-key">Local Path</span><span class="aero-kv-val" style="font-family:monospace;font-size:11.5px;">${esc(m.path)}</span>
+          <span class="aero-kv-key">File Size</span><span class="aero-kv-val">${esc(m.size_label || formatBytes(m.size_bytes))}</span>
+          <span class="aero-kv-key">Kind</span><span class="aero-kv-val">${m.kind === 'diffusion' ? 'Diffusion (.safetensors)' : 'LLM (.gguf)'}</span>
+          <span class="aero-kv-key">Quantization</span><span class="aero-kv-val">${esc(m.quant || 'Unknown')}</span>
+          <span class="aero-kv-key">Architecture</span><span class="aero-kv-val">${esc(m.architecture || 'Auto-detect')}</span>
+          <span class="aero-kv-key">Parameters</span><span class="aero-kv-val">${m.params_b ? `${esc(m.params_b)}B` : '—'}</span>
+          <span class="aero-kv-key">Context Length</span><span class="aero-kv-val">${m.context_length ? Number(m.context_length).toLocaleString() : '—'}</span>
+          <span class="aero-kv-key">Layers</span><span class="aero-kv-val">${m.layer_count || '—'}</span>
+          <span class="aero-kv-key">Est. Weights VRAM</span><span class="aero-kv-val">${formatVramGb(vramMb)} ${fit ? `(${esc(fit.label)})` : ''}</span>
+        </div>
+      </div>
+      <div class="aero-drawer-section">
+        <div class="aero-drawer-sec-title">Assigned Cluster Layers</div>
+        ${layersHtml}
+      </div>
+    `;
+
+    const footerHtml = `
+      ${m.kind === 'llm' ? '<button type="button" class="mh-btn mh-btn-primary mh-btn-sm" data-drawer-load>Load Model</button>' : ''}
+      ${m.kind === 'llm' ? '<button type="button" class="mh-btn mh-btn-ghost mh-btn-sm" data-drawer-plan>Plan Split</button>' : ''}
+      <button type="button" class="mh-btn mh-btn-ghost mh-btn-sm" data-drawer-copy>Copy Path</button>
+    `;
+
+    const bindDrawerActions = (panel) => {
+      const loadBtn = panel.querySelector('[data-drawer-load]');
+      if (loadBtn) loadBtn.onclick = () => loadModelAndReturnToChat(m.name);
+      const planBtn = panel.querySelector('[data-drawer-plan]');
+      if (planBtn) {
+        planBtn.onclick = () => requestFitPlan({
+          name: m.name,
+          displayName: m.name,
+          quant: m.quant || '',
+          size_bytes: Number(m.size_bytes || 0),
+          size_hint: m.size_label || '',
+        }, true);
+      }
+      const copyBtn = panel.querySelector('[data-drawer-copy]');
+      if (copyBtn) {
+        copyBtn.onclick = async () => {
+          try { await navigator.clipboard.writeText(m.path || m.name); } catch (_) {}
+          copyBtn.textContent = 'Copied Path!';
+          setTimeout(() => { copyBtn.textContent = 'Copy Path'; }, 1500);
+        };
+      }
+    };
+
+    window.AeroUI.drawer.open({
+      id: m.path || m.name,
+      scope: 'model',
+      title: m.name,
+      subtitle: `${m.managed ? 'Managed folder' : 'Linked external folder'} · ${m.size_label || ''}`,
+      badgeHtml: window.AeroUI.renderStatusBadge(getModelStatus(m)),
+      sectionsHtml,
+      footerHtml,
+      triggerEl,
+      onMount: bindDrawerActions,
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1083,6 +1230,7 @@
     renderCatalog();
     renderInstalledModels();
     renderFolders();
+    updateHubHeaderBadge();
     if (window.lucide) lucide.createIcons();
   }
 
@@ -1348,72 +1496,230 @@
   }
 
   function renderInstalledModels() {
-    if (!dom.installedList || !state.library) return;
-    const models = Array.isArray(state.library.models) ? state.library.models : [];
-    dom.installedList.innerHTML = '';
+    if (!state.library) return;
+    const allModels = Array.isArray(state.library.models) ? state.library.models : [];
+    const q = String(state.localFilter || '').trim().toLowerCase();
 
-    if (models.length === 0) {
-      dom.installedList.innerHTML = '<div class="mh-empty-state">No .gguf or .safetensors models found yet. Download one from Discover, drop a file above, or add your existing LM Studio / Ollama models folder.</div>';
+    if (!dom.installedTableWrap || !dom.installedTbody || !dom.installedEmpty || !window.AeroUI) {
       return;
     }
 
-    models.forEach((m) => {
-      const row = document.createElement('div');
-      row.className = 'mh-list-row';
-      const kindLabel = m.kind === 'diffusion' ? 'Diffusion' : 'LLM';
-      const locLabel = m.managed ? 'Managed' : 'Linked Path';
-      const meta = [kindLabel, m.quant, m.size_label, locLabel].filter(Boolean).join(' · ');
+    if (allModels.length === 0) {
+      dom.installedTableWrap.hidden = true;
+      dom.installedEmpty.hidden = false;
+      dom.installedEmpty.innerHTML = '';
+      dom.installedEmpty.appendChild(window.AeroUI.renderEmptyState({
+        icon: 'folder-plus',
+        title: 'No local GGUF models on disk yet',
+        description: 'Link your existing LM Studio or Ollama models folder, or browse and download verified GGUF weights from Discover.',
+        primaryAction: {
+          label: 'Link a model folder',
+          onClick: () => {
+            if (dom.browseFolderBtn) dom.browseFolderBtn.click();
+          },
+        },
+        secondaryAction: {
+          label: 'Browse / Download model',
+          onClick: () => setSubTab('discover'),
+        },
+      }));
+      return;
+    }
+
+    const filtered = q
+      ? allModels.filter((m) =>
+          `${m.name || ''} ${m.quant || ''} ${m.architecture || ''} ${m.path || ''}`.toLowerCase().includes(q)
+        )
+      : allModels;
+
+    if (filtered.length === 0) {
+      dom.installedTableWrap.hidden = true;
+      dom.installedEmpty.hidden = false;
+      dom.installedEmpty.innerHTML = '';
+      dom.installedEmpty.appendChild(window.AeroUI.renderEmptyState({
+        icon: 'search-x',
+        title: 'No models match your filter',
+        description: `No installed models matched "${state.localFilter}".`,
+        primaryAction: {
+          label: 'Clear filters',
+          onClick: () => {
+            state.localFilter = '';
+            if (dom.localFilterInput) {
+              dom.localFilterInput.value = '';
+              dom.localFilterInput.focus();
+            }
+            renderInstalledModels();
+          },
+        },
+      }));
+      return;
+    }
+
+    dom.installedEmpty.hidden = true;
+    dom.installedEmpty.innerHTML = '';
+    dom.installedTableWrap.hidden = false;
+
+    const getters = {
+      name: (m) => m.name || '',
+      quant: (m) => `${m.quant || ''} ${m.architecture || ''}`,
+      size: (m) => Number(m.size_bytes || 0),
+      vram: (m) => Number(m.vram_est_mb || Math.round((Number(m.size_bytes || 0) / (1024 * 1024)) * 1.15)),
+      status: (m) => getModelStatus(m),
+    };
+    const sorted = window.AeroUI.sortItems(filtered, state.sort, getters, (m) => m.path || m.name);
+
+    const createModelRow = (m) => {
+      const tr = document.createElement('tr');
+      tr.className = 'aero-row-clickable';
+      tr.tabIndex = 0;
+      tr.innerHTML = `
+        <td class="aero-col-name">
+          <div class="aero-cell-primary">
+            <span class="aero-ellipsis" data-field="name" tabindex="0"></span>
+            <span class="aero-subcell" data-field="loc"></span>
+          </div>
+        </td>
+        <td class="aero-col-quant"><span data-field="quant"></span></td>
+        <td class="aero-col-size aero-num"><span data-field="size"></span></td>
+        <td class="aero-col-vram aero-num">
+          <span class="aero-metric-pill" data-field="vram"></span>
+        </td>
+        <td class="aero-col-status"><span data-field="badge"></span></td>
+        <td class="aero-col-actions"><div class="aero-table-actions" data-field="actions"></div></td>
+      `;
+      tr.addEventListener('click', (e) => {
+        if (e.target.closest('button, a, input, [role="button"]')) return;
+        openModelDetailsDrawer(tr._modelData, tr);
+      });
+      tr.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === tr) {
+          e.preventDefault();
+          openModelDetailsDrawer(tr._modelData, tr);
+        }
+      });
+      return tr;
+    };
+
+    const patchModelRow = (tr, m) => {
+      tr._modelData = m;
+      const set = window.AeroUI.setTextIfChanged;
+      const nameEl = tr.querySelector('[data-field="name"]');
+      set(nameEl, m.name);
+      if (nameEl) {
+        if (nameEl.getAttribute('data-tooltip') !== m.name) {
+          nameEl.setAttribute('data-tooltip', m.name);
+          nameEl.setAttribute('title', m.name);
+        }
+      }
+      const locText = `${m.kind === 'diffusion' ? 'Diffusion' : 'LLM'} · ${m.managed ? 'Managed' : 'Linked'}`;
+      set(tr.querySelector('[data-field="loc"]'), locText);
+      const quantStr = [m.quant || 'GGUF', m.architecture].filter(Boolean).join(' · ');
+      set(tr.querySelector('[data-field="quant"]'), quantStr);
+      set(tr.querySelector('[data-field="size"]'), m.size_label || formatBytes(m.size_bytes));
+
+      const vramMb = m.vram_est_mb || Math.round((Number(m.size_bytes || 0) / (1024 * 1024)) * 1.15);
       const fit = m.kind === 'llm'
         ? quickFitSummary({ name: m.name, sizeBytes: m.size_bytes, sizeHint: m.size_label })
         : null;
-      const fitBadgeHtml = fit ? `<span class="mh-fit-badge ${fit.cls}">${esc(fit.label)}</span>` : '';
-
-      row.innerHTML = `
-        <div class="mh-list-main">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <div class="mh-list-name">${esc(m.name)}</div>
-            ${fitBadgeHtml}
-          </div>
-          <div class="mh-meta-line">${esc(meta)}</div>
-          <div class="mh-list-path">${esc(m.path)}</div>
-        </div>
-        <div class="mh-list-actions" data-model-actions></div>
-      `;
-
-      const actions = row.querySelector('[data-model-actions]');
-      if (m.kind === 'llm') {
-        const planBtn = document.createElement('button');
-        planBtn.type = 'button';
-        planBtn.className = 'clay-btn mh-btn-secondary';
-        planBtn.textContent = 'Plan Split';
-        planBtn.onclick = () => requestFitPlan({
-          name: m.name,
-          displayName: m.name,
-          quant: m.quant || '',
-          size_bytes: Number(m.size_bytes || 0),
-          size_hint: m.size_label || '',
-        }, true);
-        actions.appendChild(planBtn);
-
-        const loadBtn = document.createElement('button');
-        loadBtn.type = 'button';
-        loadBtn.className = 'mh-btn-primary mh-btn-sm';
-        loadBtn.textContent = 'Load in Cluster';
-        loadBtn.onclick = () => loadModelAndReturnToChat(m.name);
-        actions.appendChild(loadBtn);
+      const vramText = fit ? `${formatVramGb(vramMb)} · ${fit.label.split(' ')[0]}` : formatVramGb(vramMb);
+      const vramEl = tr.querySelector('[data-field="vram"]');
+      set(vramEl, vramText);
+      if (vramEl && fit && vramEl.getAttribute('data-tooltip') !== fit.label) {
+        vramEl.setAttribute('data-tooltip', `${formatVramGb(vramMb)} — ${fit.label}`);
       }
 
-      if (m.managed) {
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'mh-btn-danger';
-        delBtn.textContent = state.pendingDeleteName === m.name ? 'Confirm Delete?' : 'Delete';
-        delBtn.onclick = () => deleteManagedModel(m.name);
-        actions.appendChild(delBtn);
-      }
+      const rawStatus = getModelStatus(m);
+      window.AeroUI.patchStatusBadge(tr.querySelector('[data-field="badge"]'), rawStatus, {
+        tooltip: rawStatus === 'loading' ? 'Model is loading or downloading' : 'Ready on disk',
+      });
 
-      dom.installedList.appendChild(row);
-    });
+      const actionsEl = tr.querySelector('[data-field="actions"]');
+      if (actionsEl) {
+        const isLoading = rawStatus === 'loading';
+        const isConfirm = state.pendingDeleteName === m.name;
+        const actionSig = `${m.kind}|${isLoading}|${m.managed}|${isConfirm}`;
+        if (actionsEl.dataset.sig !== actionSig) {
+          actionsEl.dataset.sig = actionSig;
+          actionsEl.innerHTML = '';
+          if (m.kind === 'llm') {
+            const planBtn = document.createElement('button');
+            planBtn.type = 'button';
+            planBtn.className = 'mh-btn mh-btn-ghost mh-btn-sm';
+            planBtn.dataset.focusId = 'plan';
+            planBtn.textContent = 'Plan';
+            planBtn.setAttribute('data-tooltip', 'Calculate layer split & VRAM budget');
+            planBtn.onclick = (e) => {
+              e.stopPropagation();
+              requestFitPlan({
+                name: m.name,
+                displayName: m.name,
+                quant: m.quant || '',
+                size_bytes: Number(m.size_bytes || 0),
+                size_hint: m.size_label || '',
+              }, true);
+            };
+            actionsEl.appendChild(planBtn);
+
+            if (isLoading) {
+              const wrap = document.createElement('span');
+              wrap.className = 'aero-tooltip-wrap';
+              wrap.setAttribute('data-tooltip', 'Load disabled while model transfer or startup is in progress');
+              wrap.tabIndex = 0;
+              const loadBtn = document.createElement('button');
+              loadBtn.type = 'button';
+              loadBtn.className = 'mh-btn mh-btn-primary mh-btn-sm';
+              loadBtn.disabled = true;
+              loadBtn.setAttribute('aria-disabled', 'true');
+              loadBtn.textContent = 'Loading…';
+              wrap.appendChild(loadBtn);
+              actionsEl.appendChild(wrap);
+            } else {
+              const loadBtn = document.createElement('button');
+              loadBtn.type = 'button';
+              loadBtn.className = 'mh-btn mh-btn-primary mh-btn-sm';
+              loadBtn.dataset.focusId = 'load';
+              loadBtn.textContent = 'Load';
+              loadBtn.onclick = (e) => {
+                e.stopPropagation();
+                loadModelAndReturnToChat(m.name);
+              };
+              actionsEl.appendChild(loadBtn);
+            }
+          }
+          if (m.managed) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'mh-btn mh-btn-danger-ghost mh-btn-sm';
+            delBtn.dataset.focusId = 'del';
+            delBtn.textContent = isConfirm ? 'Confirm?' : 'Delete';
+            delBtn.setAttribute('data-tooltip', isConfirm ? 'Click again to delete file permanently' : 'Delete managed model file');
+            delBtn.onclick = (e) => {
+              e.stopPropagation();
+              deleteManagedModel(m.name);
+            };
+            actionsEl.appendChild(delBtn);
+          }
+        }
+      }
+      const isSelected = window.AeroUI.drawer.isOpenFor('model', m.path || m.name);
+      tr.classList.toggle('is-selected', isSelected);
+      if (isSelected) tr.setAttribute('aria-selected', 'true');
+      else tr.removeAttribute('aria-selected');
+    };
+
+    window.AeroUI.bindSortableHeaders(
+      dom.installedTable.querySelector('thead'),
+      state.sort,
+      () => renderInstalledModels()
+    );
+    window.AeroUI.reconcileRows(
+      dom.installedTbody,
+      sorted,
+      (m) => m.path || m.name,
+      createModelRow,
+      patchModelRow,
+      { scrollContainer: dom.installedTableWrap }
+    );
   }
 
   function renderFolders() {
@@ -1476,6 +1782,36 @@
     if (dom.tabDiscover) dom.tabDiscover.addEventListener('click', () => setSubTab('discover'));
     if (dom.tabLocal) dom.tabLocal.addEventListener('click', () => setSubTab('local'));
     if (dom.refreshBtn) dom.refreshBtn.addEventListener('click', refreshLibrary);
+    if (dom.primaryAddBtn) {
+      dom.primaryAddBtn.addEventListener('click', () => {
+        setSubTab('local');
+        if (dom.manualPathInput) dom.manualPathInput.focus();
+      });
+    }
+    if (window.AeroUI && dom.moreBtn && dom.moreMenu) {
+      window.AeroUI.initActionMenu(dom.moreBtn, dom.moreMenu);
+    }
+    if (dom.menuLinkFolder) {
+      dom.menuLinkFolder.addEventListener('click', () => {
+        setSubTab('local');
+        browseNativePath('folder');
+      });
+    }
+    if (dom.cleanCacheBtn) {
+      dom.cleanCacheBtn.addEventListener('click', () => {
+        state.downloads = state.downloads.filter((d) => d.status === 'downloading' || d.status === 'starting');
+        state.uploads = state.uploads.filter((u) => u.status === 'uploading');
+        renderTransfers();
+        updateHubHeaderBadge();
+        showFeedback('Cleared completed transfer items from the log.', 'ok');
+      });
+    }
+    if (dom.localFilterInput) {
+      dom.localFilterInput.addEventListener('input', (e) => {
+        state.localFilter = e.target.value || '';
+        renderInstalledModels();
+      });
+    }
 
     // VRAM Fit Meter & Auto Layer-Split Planner controls
     if (dom.fitModeCluster) {

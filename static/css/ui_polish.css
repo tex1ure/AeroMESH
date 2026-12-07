@@ -1,0 +1,1632 @@
+/* ==========================================================================
+   AEROMESH UI POLISH & SHARED PRIMITIVES
+   Loaded after liquid_glass.css or claymorphic.css so both themes inherit
+   unified layout, status tokens, tables, drawers, typography, and responsiveness.
+   ========================================================================== */
+
+/* Keep the background canvas out of the layout across theme changes. */
+#liquid-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0.10;
+}
+
+:root {
+  --aero-bg: var(--Bg-Primary, var(--bg-app, #121214));
+  --aero-surface: var(--Bg-Secondary, var(--bg-surface, #18181b));
+  --aero-elevated: var(--Bg-Tertiary, var(--bg-surface-elevated, #20222a));
+  --aero-inset: var(--BgGp-Primary, var(--bg-inset, #111216));
+  --aero-hover: var(--Fills-F2, var(--bg-surface-hover, rgba(255, 255, 255, 0.08)));
+  --aero-border: var(--Separators-S1, rgba(255, 255, 255, 0.08));
+  --aero-border-strong: var(--Separators-S2, rgba(255, 255, 255, 0.16));
+  --aero-text: var(--Labels-Primary, var(--text-main, #f4f4f6));
+  --aero-muted: var(--Labels-Secondary, var(--text-muted, #9ca3af));
+  --aero-dim: var(--Labels-Tertiary, var(--text-dim, #6b7280));
+  --aero-accent: var(--Colors-KMBlue, var(--accent-orange, #1a88ff));
+  --aero-accent-hover: var(--Colors-KMBlue-hover, var(--accent-orange-hover, #3797ff));
+  --aero-accent-dim: var(--Colors-KMBlue10, var(--accent-orange-dim, rgba(26, 136, 255, 0.14)));
+  --aero-accent-border: var(--Colors-KMBlue25, rgba(26, 136, 255, 0.3));
+  --accent: var(--aero-accent);
+  --status-ready: #22c55e;
+  --status-loading: #f59e0b;
+  --status-offline: #94a3b8;
+  --status-failed: #ef4444;
+}
+
+/* --------------------------------------------------------------------------
+   0. Zero-Specificity Fallback Layout Rules (for standalone claymorphic.css)
+   -------------------------------------------------------------------------- */
+:where(.workspace-nav) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  background-color: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+  border-radius: 10px;
+}
+
+:where(.workspace-nav-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  min-width: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--aero-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+:where(.workspace-nav-btn.active) {
+  background-color: var(--aero-elevated);
+  color: var(--aero-text);
+  font-weight: 600;
+}
+
+:where(.workspace-nav-count) {
+  font-family: "JetBrains Mono", monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--aero-accent);
+}
+
+:where(.mh-pane, .mh-section, .mh-installed-list, .mh-folders-list, .mh-repo-list, .mh-downloads-list) {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+:where(.mh-surface, .mh-dropzone) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+:where(.mh-dropzone) {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  border-style: dashed;
+  cursor: pointer;
+}
+
+:where(.mh-fit-card) {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+:where(.mh-fit-head, .mh-fit-controls, .mh-fit-verdict-row, .mh-fit-node-chips, .mh-fit-title-row, .mh-fit-verdict-right, .mh-path-input-group, .mh-path-actions-row, .mh-search-input-row, .mh-list-actions, .mh-card-actions, .mh-card-head-row) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+:where(.mh-split-bar) {
+  display: flex;
+  width: 100%;
+  height: 32px;
+  border-radius: 8px;
+  overflow: hidden;
+  background-color: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+}
+
+:where(.mh-split-seg) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 8px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f4f4f5;
+}
+
+:where(.mh-stage-grid) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+:where(.mh-stage-card) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background-color: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+  min-width: 0;
+}
+
+:where(.mh-meter-track) {
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+:where(.mh-meter-fill) {
+  height: 100%;
+  background: var(--aero-accent);
+  border-radius: 9999px;
+}
+
+:where(.concurrency-toast) {
+  position: fixed;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-16px);
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 10px;
+  background: var(--aero-surface);
+  border: 1px solid var(--aero-border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color: var(--aero-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+:where(.concurrency-toast.show) {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+:where(.models-hub-view) {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 24px 28px 56px;
+  background-color: var(--aero-bg);
+}
+
+:where(.mh-container) {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+:where(.mh-panel, .mh-surface, .mh-fit-card, .mh-downloads-panel, .mh-catalog-card) {
+  background-color: var(--aero-surface);
+  border: 1px solid var(--aero-border);
+  border-radius: 14px;
+  padding: 16px 18px;
+}
+
+:where(.mh-catalog-grid) {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 14px;
+}
+
+:where(.mh-import-grid, .cp-grid-2, .dev-grid-2) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+:where(.mh-subtabs) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  background-color: var(--aero-surface);
+  border: 1px solid var(--aero-border);
+  border-radius: 10px;
+}
+
+:where(.mh-subtab) {
+  height: 32px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--aero-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+:where(.mh-subtab.active) {
+  background-color: var(--aero-elevated);
+  color: var(--aero-text);
+  font-weight: 600;
+}
+
+:where(.mh-btn, .mh-btn-primary, .mh-btn-secondary, .mh-btn-ghost, .mh-btn-danger, .mh-btn-danger-ghost) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 13px;
+  border-radius: 9px;
+  border: 1px solid var(--aero-border-strong);
+  background: var(--aero-elevated);
+  color: var(--aero-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+:where(.mh-btn-primary) {
+  background: var(--aero-accent);
+  border-color: transparent;
+  color: #fff;
+}
+
+:where(.mh-btn-ghost) {
+  background: transparent;
+}
+
+:where(.mh-btn-danger, .mh-btn-danger-ghost) {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.35);
+}
+
+:where(.mh-btn-sm) {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+:where(.mh-input, .mh-text-input) {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  background-color: var(--aero-inset);
+  border: 1px solid var(--aero-border-strong);
+  border-radius: 9px;
+  color: var(--aero-text);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+:where(.mh-feedback) {
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--aero-border-strong);
+  background: var(--aero-elevated);
+  font-size: 13px;
+}
+
+:where(.mh-feedback.is-ok, .mh-feedback.success) {
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.12);
+  color: #86efac;
+}
+
+:where(.mh-feedback.is-error, .mh-feedback.error) {
+  border-color: rgba(239, 68, 68, 0.38);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+
+:where(.inf-drawer) {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(440px, 96vw);
+  background: var(--aero-surface);
+  border-left: 1px solid var(--aero-border-strong);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 0.22s ease;
+}
+
+:where(.inf-drawer.open) {
+  transform: translateX(0);
+}
+
+:where(.inf-drawer-backdrop) {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  z-index: 115;
+  display: none;
+}
+
+:where(.inf-drawer-backdrop.open) {
+  display: block;
+}
+
+:where(.inf-drawer-header, .inf-drawer-footer) {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--aero-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+:where(.inf-drawer-footer) {
+  border-bottom: none;
+  border-top: 1px solid var(--aero-border);
+}
+
+:where(.inf-drawer-body) {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+:where(.cp-copy-row, .cp-join-split, .cp-host-actions) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+:where(.cp-pin-box) {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+  text-align: center;
+}
+
+:where(.cp-pin-digits) {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+}
+
+:where(.dev-switch) {
+  position: relative;
+  display: inline-block;
+  width: 44px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+:where(.dev-switch input) {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+:where(.dev-switch-track) {
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border-strong);
+  cursor: pointer;
+}
+
+:where(.dev-switch-track::before) {
+  content: "";
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  left: 2px;
+  top: 2px;
+  border-radius: 50%;
+  background: var(--aero-text);
+  transition: transform 0.18s ease;
+}
+
+:where(.dev-switch input:checked + .dev-switch-track) {
+  background: var(--aero-accent);
+}
+
+:where(.dev-switch input:checked + .dev-switch-track::before) {
+  transform: translateX(20px);
+}
+
+:where(.dev-runtime-summary-grid) {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+:where(.dev-stat-box) {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+}
+
+/* --------------------------------------------------------------------------
+   1. Accessible Focus Rings & Disabled/Tooltip States (Item 9)
+   -------------------------------------------------------------------------- */
+button:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible,
+[role="menuitem"]:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+tr.aero-row-clickable:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.recessed-search:has(:focus-visible),
+.input-capsule:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+button[aria-disabled="true"],
+[role="menuitem"][aria-disabled="true"],
+.aero-tooltip-wrap > button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.aero-tooltip-wrap {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+}
+
+.aero-tooltip {
+  position: fixed;
+  z-index: 99999;
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #0d0f14;
+  color: #f4f4f6;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  word-break: break-word;
+}
+
+.aero-tooltip.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* --------------------------------------------------------------------------
+   2. Canonical Status Badges (Item 3)
+   -------------------------------------------------------------------------- */
+@keyframes aero-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.aero-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 24px;
+  min-width: 78px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
+}
+
+.aero-badge-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.aero-badge.is-ready {
+  color: #4ade80;
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.34);
+}
+
+.aero-badge.is-loading {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
+.aero-badge.is-loading svg,
+.aero-badge.is-loading .aero-badge-icon {
+  animation: aero-spin 1s linear infinite;
+}
+
+.aero-badge.is-offline {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.3);
+}
+
+.aero-badge.is-failed {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.15);
+  border-color: rgba(239, 68, 68, 0.38);
+}
+
+.aero-badge-detail {
+  font-size: 12px;
+  color: var(--aero-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* --------------------------------------------------------------------------
+   3. Unified Workspace Headers & Overflow Menus (Item 1)
+   -------------------------------------------------------------------------- */
+.aero-ws-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: nowrap;
+  min-height: 58px;
+}
+
+.aero-ws-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.aero-ws-title-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aero-ws-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.aero-ws-header .cluster-pill-badge {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  gap: 8px;
+}
+
+.aero-ws-header .model-selector-pill {
+  max-width: 280px;
+  min-width: 0;
+}
+
+.aero-ws-header #active-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aero-ws-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.aero-ws-primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--aero-accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 0.15s ease, transform 0.12s ease;
+}
+
+.aero-ws-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.aero-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.aero-overflow-trigger {
+  width: 36px;
+  height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  border: 1px solid var(--aero-border-strong);
+  background: var(--aero-elevated);
+  color: var(--aero-text);
+  cursor: pointer;
+}
+
+.aero-overflow-trigger:hover {
+  background: var(--aero-hover);
+}
+
+.aero-overflow-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 220px;
+  max-width: min(290px, calc(100vw - 24px));
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--aero-surface);
+  border: 1px solid var(--aero-border-strong);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aero-overflow-menu[hidden] {
+  display: none !important;
+}
+
+.aero-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--aero-text);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.aero-menu-item:hover:not([aria-disabled="true"]),
+.aero-menu-item:focus-visible:not([aria-disabled="true"]) {
+  background: var(--aero-hover);
+}
+
+.aero-menu-item.is-danger {
+  color: #fca5a5;
+}
+
+.aero-menu-divider {
+  height: 1px;
+  background: var(--aero-border);
+  margin: 4px 6px;
+}
+
+.aero-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* --------------------------------------------------------------------------
+   4. Empty States (Item 10)
+   -------------------------------------------------------------------------- */
+.aero-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 32px 24px;
+  border-radius: 14px;
+  background: var(--aero-surface);
+  border: 1px dashed var(--aero-border-strong);
+  color: var(--aero-muted);
+}
+
+.aero-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--aero-accent-dim);
+  border: 1px solid var(--aero-accent-border);
+  color: var(--aero-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.aero-empty-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.aero-empty-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--aero-text);
+}
+
+.aero-empty-desc {
+  max-width: 460px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--aero-muted);
+}
+
+.aero-empty-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+/* --------------------------------------------------------------------------
+   5. Clean Sticky Sortable Tables & Anti-Jitter Metrics (Items 2, 4)
+   -------------------------------------------------------------------------- */
+.aero-table-wrap {
+  width: 100%;
+  max-height: 420px;
+  overflow: auto;
+  border-radius: 14px;
+  border: 1px solid var(--aero-border);
+  background: var(--aero-surface);
+  overscroll-behavior: contain;
+}
+
+.aero-table {
+  width: 100%;
+  min-width: 680px;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 13px;
+}
+
+.aero-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--aero-elevated);
+  color: var(--aero-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--aero-border-strong);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.aero-table thead th.aero-num {
+  text-align: right;
+}
+
+.aero-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.aero-table thead th.aero-num .aero-sort-btn {
+  flex-direction: row-reverse;
+}
+
+.aero-sort-btn:hover {
+  color: var(--aero-text);
+}
+
+.aero-sort-indicator {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.aero-table tbody td {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--aero-border);
+  color: var(--aero-text);
+  vertical-align: middle;
+}
+
+.aero-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.aero-row-clickable {
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.aero-row-clickable:hover td {
+  background: var(--aero-hover);
+}
+
+.aero-row-clickable[aria-selected="true"] td,
+.aero-row-clickable.is-selected td {
+  background: var(--aero-accent-dim);
+}
+
+.aero-num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.aero-col-name { width: 32%; min-width: 190px; }
+.aero-col-quant { width: 12%; min-width: 88px; }
+.aero-col-size { width: 12%; min-width: 92px; }
+.aero-col-vram { width: 15%; min-width: 118px; }
+.aero-col-status { width: 14%; min-width: 112px; }
+.aero-col-latency { width: 12%; min-width: 92px; }
+.aero-col-actions { width: 205px; min-width: 198px; text-align: right; }
+
+.aero-table-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.aero-table-actions .mh-btn-sm {
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.aero-cell-primary {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.aero-ellipsis {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--aero-text);
+}
+
+.aero-subcell {
+  font-size: 11.5px;
+  color: var(--aero-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aero-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 72px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.aero-filter-input {
+  max-width: 280px;
+  height: 34px;
+}
+
+/* --------------------------------------------------------------------------
+   6. Reusable Slide-In / Docked Details Drawer (Items 6, 8)
+   -------------------------------------------------------------------------- */
+.aero-details-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.56);
+  z-index: 105;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.aero-details-drawer {
+  width: 0;
+  min-width: 0;
+  max-width: 400px;
+  height: 100%;
+  overflow: hidden;
+  background: var(--aero-surface);
+  border-left: 0 solid var(--aero-border-strong);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  transition: width 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  z-index: 110;
+}
+
+.aero-details-drawer.is-open {
+  width: 390px;
+  border-left-width: 1px;
+}
+
+.aero-drawer-head {
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--aero-border);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.aero-drawer-head-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aero-drawer-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--aero-text);
+  word-break: break-word;
+  line-height: 1.3;
+}
+
+.aero-drawer-subtitle {
+  font-size: 12px;
+  color: var(--aero-muted);
+  word-break: break-word;
+}
+
+.aero-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.aero-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+}
+
+.aero-drawer-sec-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--aero-muted);
+}
+
+.aero-kv-list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  font-size: 12.5px;
+}
+
+.aero-kv-key {
+  color: var(--aero-dim);
+  white-space: nowrap;
+}
+
+.aero-kv-val {
+  color: var(--aero-text);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+  text-align: right;
+}
+
+.aero-event-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.aero-event-item {
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--aero-surface);
+  border: 1px solid var(--aero-border);
+}
+
+.aero-event-time {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: var(--aero-dim);
+  margin-right: 6px;
+}
+
+.aero-drawer-footer {
+  padding: 12px 18px;
+  border-top: 1px solid var(--aero-border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* --------------------------------------------------------------------------
+   7. Readable Chat Prose Typography (Item 5)
+   -------------------------------------------------------------------------- */
+.assistant-card {
+  min-width: 0;
+}
+
+.markdown-body.chat-prose {
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--aero-text);
+  min-width: 0;
+}
+
+.markdown-body.chat-prose > p,
+.markdown-body.chat-prose > ul,
+.markdown-body.chat-prose > ol,
+.markdown-body.chat-prose > h1,
+.markdown-body.chat-prose > h2,
+.markdown-body.chat-prose > h3,
+.markdown-body.chat-prose > h4,
+.markdown-body.chat-prose > blockquote {
+  max-width: 72ch;
+}
+
+.markdown-body.chat-prose p {
+  margin: 0 0 0.85em 0;
+  line-height: 1.65;
+}
+
+.markdown-body.chat-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body.chat-prose h1,
+.markdown-body.chat-prose h2,
+.markdown-body.chat-prose h3,
+.markdown-body.chat-prose h4 {
+  margin: 1.4em 0 0.45em 0;
+  line-height: 1.3;
+  font-weight: 700;
+  color: var(--aero-text);
+}
+
+.markdown-body.chat-prose h1:first-child,
+.markdown-body.chat-prose h2:first-child,
+.markdown-body.chat-prose h3:first-child,
+.markdown-body.chat-prose h4:first-child {
+  margin-top: 0;
+}
+
+.markdown-body.chat-prose h1 { font-size: 1.45em; }
+.markdown-body.chat-prose h2 { font-size: 1.24em; }
+.markdown-body.chat-prose h3 { font-size: 1.09em; }
+.markdown-body.chat-prose h4 { font-size: 1.0em; color: var(--aero-muted); }
+
+.markdown-body.chat-prose ul,
+.markdown-body.chat-prose ol {
+  margin: 0 0 0.85em 0;
+  padding-left: 1.45em;
+}
+
+.markdown-body.chat-prose li {
+  margin-bottom: 0.35em;
+  line-height: 1.65;
+}
+
+.markdown-body.chat-prose li::marker {
+  color: var(--aero-accent);
+  font-weight: 600;
+}
+
+.markdown-body.chat-prose blockquote {
+  margin: 0.9em 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--aero-accent);
+  background: var(--aero-accent-dim);
+  border-radius: 0 10px 10px 0;
+  color: var(--aero-text);
+}
+
+.chat-table-scroll,
+.markdown-body.chat-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.markdown-body.chat-prose > table {
+  margin: 1em 0;
+  border: 1px solid var(--aero-border-strong);
+  background: var(--aero-inset);
+}
+
+.chat-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
+  border: 1px solid var(--aero-border-strong);
+  border-radius: 10px;
+  background: var(--aero-inset);
+}
+
+.chat-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.markdown-body.chat-prose th,
+.markdown-body.chat-prose td,
+.chat-table-scroll th,
+.chat-table-scroll td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--aero-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.markdown-body.chat-prose thead th,
+.chat-table-scroll thead th {
+  background: var(--aero-elevated);
+  font-weight: 700;
+  color: var(--aero-text);
+  white-space: nowrap;
+}
+
+.markdown-body.chat-prose tr:last-child td,
+.chat-table-scroll tr:last-child td {
+  border-bottom: none;
+}
+
+.chat-table-scroll td.is-num,
+.chat-table-scroll th.is-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.markdown-body.chat-prose .code-block-wrapper {
+  width: 100%;
+  max-width: 100%;
+  margin: 1em 0;
+  border-radius: 10px;
+  border: 1px solid var(--aero-border-strong);
+  overflow: hidden;
+  background: #16181e;
+}
+
+.markdown-body.chat-prose .code-block-wrapper pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.chat-citation-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin: 0 2px;
+  border-radius: 5px;
+  background: var(--aero-accent-dim);
+  border: 1px solid var(--aero-accent-border);
+  color: var(--aero-accent);
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: baseline;
+}
+
+/* --------------------------------------------------------------------------
+   8. Grouped Settings & About Modals (Items 7, 11)
+   -------------------------------------------------------------------------- */
+.aero-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 200;
+}
+
+.aero-modal-backdrop[hidden] {
+  display: none !important;
+}
+
+.aero-modal-card {
+  width: min(760px, 100%);
+  max-height: min(88vh, 780px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: var(--aero-surface);
+  border: 1px solid var(--aero-border-strong);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.aero-modal-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--aero-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.aero-modal-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--aero-text);
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.aero-settings-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--aero-border);
+  background: var(--aero-inset);
+  flex-wrap: wrap;
+}
+
+.aero-settings-tab {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--aero-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.aero-settings-tab.active {
+  background: var(--aero-elevated);
+  border-color: var(--aero-border-strong);
+  color: var(--aero-text);
+}
+
+.aero-settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.aero-settings-pane[hidden] {
+  display: none !important;
+}
+
+.aero-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.aero-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aero-field.is-full {
+  grid-column: 1 / -1;
+}
+
+.aero-field label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--aero-text);
+}
+
+.aero-field-hint {
+  font-size: 11.5px;
+  color: var(--aero-dim);
+}
+
+.aero-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 9px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border-strong);
+  color: var(--aero-text);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.aero-input[aria-invalid="true"] {
+  border-color: #ef4444;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.field-error {
+  min-height: 16px;
+  font-size: 11.5px;
+  color: #fca5a5;
+  font-weight: 500;
+}
+
+.aero-save-bar {
+  padding: 12px 20px;
+  border-top: 1px solid var(--aero-border);
+  background: var(--aero-inset);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.aero-save-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--aero-muted);
+}
+
+.aero-save-status.is-saved {
+  color: #4ade80;
+}
+
+.aero-restart-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+}
+
+.aero-sidebar-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aero-release-notes {
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--aero-inset);
+  border: 1px solid var(--aero-border);
+}
+
+.aero-sr-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+}
+
+/* --------------------------------------------------------------------------
+   9. Adaptive Half-Screen & Narrow Window Layouts (Item 8)
+   -------------------------------------------------------------------------- */
+.aero-sidebar-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.56);
+  z-index: 44;
+}
+
+.aero-sidebar-backdrop.is-open {
+  display: block;
+}
+
+.aero-mobile-menu-btn {
+  display: none !important;
+  flex-shrink: 0;
+}
+
+#sidebar.is-rail {
+  width: 64px !important;
+  min-width: 64px !important;
+  max-width: 64px !important;
+  margin-left: 0 !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  overflow: hidden;
+}
+
+#sidebar.is-rail .sidebar-header {
+  padding: 12px 8px;
+  align-items: center;
+}
+
+#sidebar.is-rail .brand-title,
+#sidebar.is-rail .btn-new-chat span,
+#sidebar.is-rail .workspace-nav-btn span,
+#sidebar.is-rail .search-container,
+#sidebar.is-rail .sidebar-history,
+#sidebar.is-rail #sidebar-telemetry-card,
+#sidebar.is-rail .sidebar-footer span {
+  display: none !important;
+}
+
+#sidebar.is-rail .workspace-nav {
+  grid-template-columns: 1fr;
+  width: 46px;
+}
+
+#sidebar.is-rail .btn-new-chat,
+#sidebar.is-rail .workspace-nav-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 0;
+}
+
+#sidebar.is-rail .sidebar-footer {
+  padding: 10px 8px;
+}
+
+#sidebar.is-rail .aero-sidebar-footer-actions {
+  flex-direction: column;
+}
+
+@media (max-width: 960px) {
+  .aero-details-drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    max-width: 92vw;
+    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.55);
+  }
+  .aero-details-drawer.is-open + .aero-details-backdrop,
+  .aero-details-backdrop.is-open {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (max-width: 820px) {
+  .mh-import-grid,
+  .cp-grid-2,
+  .dev-grid-2,
+  .aero-settings-grid {
+    grid-template-columns: 1fr !important;
+  }
+  .models-hub-view {
+    padding: 16px 16px 40px;
+  }
+  .aero-ws-title-row {
+    gap: 6px;
+  }
+  .toolbar-secondary {
+    display: none !important;
+  }
+}
+
+@media (max-width: 760px) {
+  .aero-mobile-menu-btn {
+    display: inline-flex !important;
+  }
+  #sidebar:not(.is-rail) {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 45;
+    box-shadow: 12px 0 36px rgba(0, 0, 0, 0.7);
+  }
+  #sidebar.collapsed {
+    margin-left: -260px !important;
+  }
+  .top-nav {
+    padding: 10px 12px !important;
+  }
+  .model-selector-pill {
+    max-width: 185px;
+    overflow: hidden;
+  }
+  #active-model-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

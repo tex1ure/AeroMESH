@@ -160,7 +160,15 @@ window.getApiUrl = window.getApiUrl || function(path) {
     infPresetNameInput: document.getElementById('inf-preset-name-input'),
     infPresetSaveBtn: document.getElementById('inf-preset-save-btn'),
     infPresetStatus: document.getElementById('inf-preset-status'),
-    infResetBtn: document.getElementById('inf-reset-btn')
+    infResetBtn: document.getElementById('inf-reset-btn'),
+    chatStatusBadge: document.getElementById('chat-status-badge'),
+    btnChatNewPrimary: document.getElementById('btn-chat-new-primary'),
+    btnChatClearCurrent: document.getElementById('btn-chat-clear-current'),
+    btnChatOpenAppSettings: document.getElementById('btn-chat-open-app-settings'),
+    btnOpenAppSettings: document.getElementById('btn-open-app-settings'),
+    btnOpenAbout: document.getElementById('btn-open-about'),
+    sidebarBackdrop: document.getElementById('aero-sidebar-backdrop'),
+    srLive: document.getElementById('aero-sr-live')
   };
 
   // --- INITIALIZATION ---
@@ -184,10 +192,13 @@ window.getApiUrl = window.getApiUrl || function(path) {
   }
 
   async function init() {
+    applyStoredTheme();
+    loadAppSettings();
     loadConversations();
     loadCustomPromptPresets();
     renderPresetOptions();
     setupEventListeners();
+    syncResponsiveSidebar();
     configureMarked();
     initDockResizeObserver();
 
@@ -393,12 +404,36 @@ window.getApiUrl = window.getApiUrl || function(path) {
           activeModel = null;
           elements.activeModelName.textContent = 'No Models Discovered';
         }
+        updateHeroModelPrompt();
         renderModelDropdown();
       }
     } catch (e) {
       if (!modelSwitchPending && revision === modelSelectionRevision) {
         elements.activeModelName.textContent = 'Coordinator Offline';
+        updateHeroModelPrompt();
       }
+    }
+  }
+
+  function updateHeroModelPrompt() {
+    const heroSub = document.getElementById('hero-model-subtitle');
+    if (!heroSub) return;
+    let ctaWrap = document.getElementById('hero-no-model-cta');
+    const needsModel = !activeModel && availableModels.length === 0;
+    if (needsModel) {
+      if (!ctaWrap) {
+        ctaWrap = document.createElement('div');
+        ctaWrap.id = 'hero-no-model-cta';
+        ctaWrap.style.marginTop = '12px';
+        ctaWrap.innerHTML = `<button type="button" id="hero-select-model-btn" class="mh-btn mh-btn-primary mh-btn-sm">Select a model</button>`;
+        heroSub.insertAdjacentElement('afterend', ctaWrap);
+        ctaWrap.querySelector('#hero-select-model-btn').onclick = () => {
+          if (typeof window.openModelHub === 'function') window.openModelHub('local');
+        };
+      }
+      ctaWrap.hidden = false;
+    } else if (ctaWrap) {
+      ctaWrap.hidden = true;
     }
   }
 
@@ -633,13 +668,18 @@ window.getApiUrl = window.getApiUrl || function(path) {
       elements.topStatusDot.classList.remove('generating');
       elements.topStatusText.textContent = 'Worker Disconnected';
       elements.topStatusText.parentElement.style.color = 'var(--accent-orange)';
+      if (window.AeroUI && elements.chatStatusBadge) {
+        window.AeroUI.patchStatusBadge(elements.chatStatusBadge, 'failed', {
+          tooltip: 'Coordinator reachable, but worker node is disconnected'
+        });
+      }
 
       elements.modalStatusDot.classList.add('offline');
       elements.modalStatusDot.classList.remove('generating');
       elements.modalClusterStatus.textContent =
         'Coordinator is running but no worker peer is reachable. Run: aeromesh worker --port 50052';
       elements.modalClusterStatus.style.color = 'var(--accent-orange)';
-      if (window.lucide) lucide.createIcons();
+      if (window.lucide) lucide.createIcons({ root: elements.clusterStatsDynamic });
       return;
     }
 
@@ -691,20 +731,35 @@ window.getApiUrl = window.getApiUrl || function(path) {
         </div>
       `;
 
-      // 2. Top-bar pill
+      // 2. Top-bar pill & canonical status badge
       if (workerDisconnected) {
         elements.topStatusDot.classList.add('offline');
         elements.topStatusDot.classList.remove('generating');
         elements.topStatusText.textContent = 'Worker Disconnected';
         elements.topStatusText.parentElement.style.color = 'var(--accent-orange)';
+        if (window.AeroUI && elements.chatStatusBadge) {
+          window.AeroUI.patchStatusBadge(elements.chatStatusBadge, 'offline', {
+            tooltip: 'Worker disconnected — reconnect peer to resume mesh'
+          });
+        }
       } else {
         elements.topStatusDot.classList.remove('offline');
         if (state === 'online_generating') {
           elements.topStatusDot.classList.add('generating');
           elements.topStatusText.textContent = isDirectWg ? `Cluster Inferring (${totalNodes} Nodes)` : 'Cluster Inferring';
+          if (window.AeroUI && elements.chatStatusBadge) {
+            window.AeroUI.patchStatusBadge(elements.chatStatusBadge, 'loading', {
+              tooltip: elements.topStatusText.textContent
+            });
+          }
         } else {
           elements.topStatusDot.classList.remove('generating');
           elements.topStatusText.textContent = isDirectWg ? `${totalNodes} Nodes Connected (Direct WG)` : 'Pipeline Connected (Local)';
+          if (window.AeroUI && elements.chatStatusBadge) {
+            window.AeroUI.patchStatusBadge(elements.chatStatusBadge, 'ready', {
+              tooltip: elements.topStatusText.textContent
+            });
+          }
         }
         elements.topStatusText.parentElement.style.color = 'var(--accent-mint)';
       }
@@ -773,7 +828,10 @@ window.getApiUrl = window.getApiUrl || function(path) {
         `
         }
       `);
-      if (window.lucide) lucide.createIcons();
+      if (window.AeroUI) {
+        window.AeroUI.refreshIcons(elements.clusterStatsDynamic);
+        if (isTelemetryModalOpen()) window.AeroUI.refreshIcons(elements.telemetryModal);
+      }
     } else {
       // Offline state
       // 1. Sidebar indicator
@@ -781,6 +839,11 @@ window.getApiUrl = window.getApiUrl || function(path) {
       elements.sidebarStatusDot.classList.remove('generating');
       elements.clusterStatusLabel.textContent = 'Coordinator Offline';
       elements.clusterStatusLabel.style.color = 'var(--accent-coral)';
+      if (window.AeroUI && elements.chatStatusBadge) {
+        window.AeroUI.patchStatusBadge(elements.chatStatusBadge, 'offline', {
+          tooltip: 'Coordinator Offline — start Coordinator or Full Local Mesh'
+        });
+      }
 
       // Show "Start: cargo run -- serve" hint ONLY in offline state
       elements.clusterStatsDynamic.innerHTML = `
@@ -1410,10 +1473,11 @@ window.getApiUrl = window.getApiUrl || function(path) {
       }
 
       const markdownBody = document.createElement('div');
-      markdownBody.className = 'markdown-body';
+      markdownBody.className = 'markdown-body chat-prose';
       markdownBody.innerHTML = renderMarkdown(answerText || (isStillThinking ? '' : rawContent));
 
       enhanceCodeBlocks(markdownBody);
+      enhanceRichProse(markdownBody);
       renderMath(markdownBody);
 
       card.appendChild(markdownBody);
@@ -1504,7 +1568,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     // Markdown Answer Body
     const markdownBody = document.createElement('div');
-    markdownBody.className = 'markdown-body';
+    markdownBody.className = 'markdown-body chat-prose';
     card.appendChild(markdownBody);
 
     // Message Actions
@@ -1575,6 +1639,7 @@ window.getApiUrl = window.getApiUrl || function(path) {
       finalize(rawText, metrics) {
         copyText = renderResponse(rawText, false);
         enhanceCodeBlocks(markdownBody);
+        enhanceRichProse(markdownBody);
         renderMath(markdownBody);
 
         if (metrics.failed) {
@@ -1630,8 +1695,8 @@ window.getApiUrl = window.getApiUrl || function(path) {
       header.className = 'code-block-header';
       header.innerHTML = `
         <span style="font-family: monospace; text-transform: uppercase; color: var(--accent-orange); font-size: 10.5px;">${escapeHtml(lang)}</span>
-        <button class="copy-code-btn" title="Copy Code">
-          <i data-lucide="copy" style="width: 11px; height: 11px;"></i>
+        <button class="copy-code-btn" type="button" aria-label="Copy code block" data-tooltip="Copy code">
+          <i data-lucide="copy" style="width: 11px; height: 11px;" aria-hidden="true"></i>
           <span>Copy</span>
         </button>
       `;
@@ -1641,13 +1706,15 @@ window.getApiUrl = window.getApiUrl || function(path) {
         const textToCopy = code ? code.innerText : pre.innerText;
         navigator.clipboard.writeText(textToCopy).then(() => {
           copyBtn.classList.add('copied');
+          copyBtn.setAttribute('data-tooltip', 'Copied!');
           copyBtn.innerHTML = '<i data-lucide="check" style="width: 11px; height: 11px;"></i><span>Copied!</span>';
-          if (window.lucide) lucide.createIcons();
+          if (window.lucide) lucide.createIcons({ root: copyBtn });
           if (copyBtn._copyTimer) clearTimeout(copyBtn._copyTimer);
           copyBtn._copyTimer = setTimeout(() => {
             copyBtn.classList.remove('copied');
+            copyBtn.setAttribute('data-tooltip', 'Copy code');
             copyBtn.innerHTML = '<i data-lucide="copy" style="width: 11px; height: 11px;"></i><span>Copy</span>';
-            if (window.lucide) lucide.createIcons();
+            if (window.lucide) lucide.createIcons({ root: copyBtn });
           }, 2000);
         }).catch(() => {});
       };
@@ -1655,6 +1722,55 @@ window.getApiUrl = window.getApiUrl || function(path) {
       pre.parentNode.insertBefore(wrapper, pre);
       wrapper.appendChild(header);
       wrapper.appendChild(pre);
+    });
+  }
+
+  function enhanceRichProse(container) {
+    if (!container) return;
+    // Wrap markdown tables cleanly in a horizontal scroller and right-align numeric columns
+    container.querySelectorAll('table').forEach((tbl) => {
+      if (tbl.parentElement && tbl.parentElement.classList.contains('chat-table-scroll')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'chat-table-scroll';
+      tbl.parentNode.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
+
+      tbl.querySelectorAll('tbody tr').forEach((tr) => {
+        Array.from(tr.cells).forEach((td) => {
+          const val = (td.textContent || '').trim();
+          if (/^[-+]?[\d,.]+(%|ms|s|GB|MB|KB|tok\/s)?$/i.test(val)) {
+            td.classList.add('is-num');
+          }
+        });
+      });
+    });
+
+    // Style inline citations like [1] outside pre/code/links cleanly as chips
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !/\[\d{1,3}\]/.test(node.nodeValue)) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (!p || p.closest('pre, code, a, sup, .chat-citation-chip')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const textNodes = [];
+    let cur;
+    while ((cur = walker.nextNode())) textNodes.push(cur);
+    textNodes.forEach((txt) => {
+      const frag = document.createDocumentFragment();
+      const parts = txt.nodeValue.split(/(\[\d{1,3}\])/g);
+      parts.forEach((part) => {
+        if (/^\[\d{1,3}\]$/.test(part)) {
+          const sup = document.createElement('sup');
+          sup.className = 'chat-citation-chip';
+          sup.textContent = part;
+          frag.appendChild(sup);
+        } else if (part) {
+          frag.appendChild(document.createTextNode(part));
+        }
+      });
+      txt.parentNode.replaceChild(frag, txt);
     });
   }
 
@@ -2044,11 +2160,519 @@ window.getApiUrl = window.getApiUrl || function(path) {
     }
   }
 
+  // --- ADAPTIVE SIDEBAR, GROUPED SETTINGS & ABOUT PANEL ---
+  const THEME_HREFS = {
+    liquid_glass: '/static/css/liquid_glass.css?v=kimi12',
+    claymorphic: '/static/css/claymorphic.css?v=1',
+  };
+  const APP_SETTINGS_KEY = 'aeromesh_app_settings_v1';
+  const SIDEBAR_PREF_KEY = 'aeromesh_sidebar_pref';
+  const DEFAULT_APP_SETTINGS = {
+    theme: 'liquid_glass',
+    startupView: 'chat',
+    showLauncher: true,
+    n_ctx: 4096,
+    ngl: -1,
+    temperature: 0.7,
+    vramBudgetMb: 512,
+    ditEnabled: false,
+    apiBind: '127.0.0.1',
+    apiPort: 8080,
+    workerPort: 50052,
+    syncTimeout: 10,
+    modelsDir: 'models/',
+  };
+  let appSettings = { ...DEFAULT_APP_SETTINGS };
+  let lastSavedSettingsSnapshot = '';
+  let cachedBuildInfo = null;
+
+  function applyTheme(themeName) {
+    const t = themeName === 'claymorphic' ? 'claymorphic' : 'liquid_glass';
+    const link = document.getElementById('theme-stylesheet');
+    if (link && link.getAttribute('href') !== THEME_HREFS[t]) {
+      link.setAttribute('href', THEME_HREFS[t]);
+    }
+    document.documentElement.setAttribute('data-theme', t);
+    try { localStorage.setItem('aeromesh_theme', t); } catch (_) {}
+  }
+  window.setAeroTheme = applyTheme;
+
+  function applyStoredTheme() {
+    let saved = 'liquid_glass';
+    try { saved = localStorage.getItem('aeromesh_theme') || 'liquid_glass'; } catch (_) {}
+    applyTheme(saved);
+  }
+
+  function loadAppSettings() {
+    try {
+      const raw = localStorage.getItem(APP_SETTINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        appSettings = { ...DEFAULT_APP_SETTINGS, ...(parsed || {}) };
+      }
+      const themePref = localStorage.getItem('aeromesh_theme');
+      if (themePref === 'liquid_glass' || themePref === 'claymorphic') {
+        appSettings.theme = themePref;
+      }
+    } catch (_) {
+      appSettings = { ...DEFAULT_APP_SETTINGS };
+    }
+    window.__ditImageMode = Boolean(appSettings.ditEnabled);
+  }
+
+  function syncResponsiveSidebar() {
+    const sb = elements.sidebar;
+    if (!sb) return;
+    const w = window.innerWidth;
+    if (w <= 760) {
+      sb.classList.remove('is-rail');
+      sb.classList.add('collapsed');
+      if (elements.sidebarBackdrop) elements.sidebarBackdrop.classList.remove('is-open');
+    } else if (w <= 1024) {
+      sb.classList.remove('collapsed');
+      sb.classList.add('is-rail');
+      if (elements.sidebarBackdrop) elements.sidebarBackdrop.classList.remove('is-open');
+    } else {
+      sb.classList.remove('is-rail');
+      if (elements.sidebarBackdrop) elements.sidebarBackdrop.classList.remove('is-open');
+      let desktopPref = 'expanded';
+      try { desktopPref = localStorage.getItem(SIDEBAR_PREF_KEY) || 'expanded'; } catch (_) {}
+      sb.classList.toggle('collapsed', desktopPref === 'collapsed');
+    }
+  }
+
+  function toggleResponsiveSidebar() {
+    const sb = elements.sidebar;
+    if (!sb) return;
+    const w = window.innerWidth;
+    if (w <= 760) {
+      const isNowCollapsed = sb.classList.toggle('collapsed');
+      if (elements.sidebarBackdrop) elements.sidebarBackdrop.classList.toggle('is-open', !isNowCollapsed);
+    } else if (w <= 1024) {
+      sb.classList.toggle('is-rail');
+      sb.classList.remove('collapsed');
+    } else {
+      const collapsed = sb.classList.toggle('collapsed');
+      try { localStorage.setItem(SIDEBAR_PREF_KEY, collapsed ? 'collapsed' : 'expanded'); } catch (_) {}
+    }
+  }
+
+  function announcePolite(msg) {
+    if (elements.srLive) {
+      elements.srLive.textContent = '';
+      setTimeout(() => { if (elements.srLive) elements.srLive.textContent = msg; }, 20);
+    }
+  }
+
+  function readSettingsFormValues() {
+    const g = (id) => document.getElementById(id);
+    return {
+      theme: g('set-theme')?.value || 'liquid_glass',
+      startupView: g('set-startup-view')?.value || 'chat',
+      showLauncher: Boolean(g('set-show-launcher')?.checked),
+      n_ctx: Number(g('set-n-ctx')?.value),
+      ngl: Number(g('set-ngl')?.value),
+      temperature: Number(g('set-temperature')?.value),
+      vramBudgetMb: Number(g('set-vram-budget')?.value),
+      ditEnabled: Boolean(g('set-dit-enabled')?.checked),
+      apiBind: g('set-api-bind')?.value || '127.0.0.1',
+      apiPort: Number(g('set-api-port')?.value),
+      workerPort: Number(g('set-worker-port')?.value),
+      syncTimeout: Number(g('set-sync-timeout')?.value),
+      modelsDir: (g('set-models-dir')?.value || '').trim(),
+    };
+  }
+
+  function clearSettingsErrors() {
+    document.querySelectorAll('#aero-settings-form .field-error').forEach((el) => { el.textContent = ''; });
+    document.querySelectorAll('#aero-settings-form [aria-invalid="true"]').forEach((el) => {
+      el.removeAttribute('aria-invalid');
+    });
+  }
+
+  function validateSettingsForm() {
+    clearSettingsErrors();
+    const vals = readSettingsFormValues();
+    const errs = [];
+    const fail = (inputId, errId, tab, msg) => {
+      errs.push({ inputId, errId, tab, msg });
+      const inp = document.getElementById(inputId);
+      const errEl = document.getElementById(errId);
+      if (inp) inp.setAttribute('aria-invalid', 'true');
+      if (errEl) errEl.textContent = msg;
+    };
+
+    if (!Number.isInteger(vals.n_ctx) || vals.n_ctx < 512 || vals.n_ctx > 131072) {
+      fail('set-n-ctx', 'err-set-n-ctx', 'inference', 'Context size must be an integer between 512 and 131,072.');
+    }
+    if (!Number.isInteger(vals.ngl) || vals.ngl < -1 || vals.ngl > 999) {
+      fail('set-ngl', 'err-set-ngl', 'inference', 'GPU offload layers must be between -1 (all) and 999.');
+    }
+    if (!Number.isFinite(vals.temperature) || vals.temperature < 0 || vals.temperature > 2) {
+      fail('set-temperature', 'err-set-temperature', 'inference', 'Temperature must be between 0.0 and 2.0.');
+    }
+    if (!Number.isInteger(vals.vramBudgetMb) || vals.vramBudgetMb < 128 || vals.vramBudgetMb > 65536) {
+      fail('set-vram-budget', 'err-set-vram-budget', 'inference', 'VRAM reserve must be between 128 and 65,536 MB.');
+    }
+    if (!Number.isInteger(vals.apiPort) || vals.apiPort < 1 || vals.apiPort > 65535) {
+      fail('set-api-port', 'err-set-api-port', 'network', 'API port must be between 1 and 65535.');
+    }
+    if (!Number.isInteger(vals.workerPort) || vals.workerPort < 1 || vals.workerPort > 65535) {
+      fail('set-worker-port', 'err-set-worker-port', 'network', 'Worker port must be between 1 and 65535.');
+    } else if (vals.apiPort === vals.workerPort) {
+      fail('set-worker-port', 'err-set-worker-port', 'network', 'Worker port must differ from Coordinator API port.');
+    }
+    if (!Number.isInteger(vals.syncTimeout) || vals.syncTimeout < 2 || vals.syncTimeout > 120) {
+      fail('set-sync-timeout', 'err-set-sync-timeout', 'network', 'Sync timeout must be between 2 and 120 seconds.');
+    }
+    if (!vals.modelsDir) {
+      fail('set-models-dir', 'err-set-models-dir', 'storage', 'Model directory path cannot be empty.');
+    }
+
+    return { valid: errs.length === 0, vals, errs };
+  }
+
+  function switchSettingsTab(tabName) {
+    document.querySelectorAll('.aero-settings-tab').forEach((btn) => {
+      const active = btn.getAttribute('data-settings-tab') === tabName;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    document.querySelectorAll('.aero-settings-pane').forEach((pane) => {
+      pane.hidden = pane.getAttribute('data-settings-pane') !== tabName;
+    });
+  }
+
+  function updateSettingsDirtyState() {
+    const saveBtn = document.getElementById('aero-settings-save');
+    const statusEl = document.getElementById('aero-settings-status');
+    const curSnap = JSON.stringify(readSettingsFormValues());
+    const dirty = curSnap !== lastSavedSettingsSnapshot;
+    if (saveBtn) saveBtn.disabled = !dirty;
+    if (statusEl && dirty) {
+      statusEl.className = 'aero-save-status';
+      statusEl.innerHTML = '<span>Unsaved changes</span>';
+    }
+  }
+
+  async function openAppSettingsModal(initialTab) {
+    const modal = document.getElementById('aero-settings-modal');
+    if (!modal) return;
+    loadAppSettings();
+    try {
+      const [cfgRes, libRes] = await Promise.all([
+        fetch(getApiUrl('/api/server/config')).catch(() => null),
+        fetch(getApiUrl('/api/models/library')).catch(() => null),
+      ]);
+      if (cfgRes && cfgRes.ok) {
+        const cfg = await cfgRes.json().catch(() => ({}));
+        if (cfg.n_ctx) appSettings.n_ctx = Number(cfg.n_ctx);
+        if (cfg.ngl !== undefined) appSettings.ngl = Number(cfg.ngl);
+        if (cfg.bind_host) appSettings.apiBind = cfg.bind_host;
+      }
+      if (libRes && libRes.ok) {
+        const lib = await libRes.json().catch(() => ({}));
+        if (lib.primary_dir) appSettings.modelsDir = lib.primary_dir;
+        const preview = document.getElementById('set-linked-folders-preview');
+        if (preview) {
+          const dirs = Array.isArray(lib.directories) ? lib.directories : [];
+          preview.textContent = dirs.length
+            ? dirs.map((d) => `${d.path} (${d.model_count || 0})`).join(' · ')
+            : 'No extra directories linked yet.';
+        }
+      }
+    } catch (_) {}
+
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = String(v); };
+    const setChk = (id, v) => { const el = document.getElementById(id); if (el) el.checked = Boolean(v); };
+    setVal('set-theme', appSettings.theme);
+    setVal('set-startup-view', appSettings.startupView);
+    setChk('set-show-launcher', appSettings.showLauncher);
+    setVal('set-n-ctx', appSettings.n_ctx);
+    setVal('set-ngl', appSettings.ngl);
+    setVal('set-temperature', Number(appSettings.temperature).toFixed(2));
+    setVal('set-vram-budget', appSettings.vramBudgetMb);
+    setChk('set-dit-enabled', appSettings.ditEnabled);
+    setVal('set-api-bind', appSettings.apiBind);
+    setVal('set-api-port', appSettings.apiPort);
+    setVal('set-worker-port', appSettings.workerPort);
+    setVal('set-sync-timeout', appSettings.syncTimeout);
+    setVal('set-models-dir', appSettings.modelsDir);
+
+    clearSettingsErrors();
+    lastSavedSettingsSnapshot = JSON.stringify(readSettingsFormValues());
+    const saveBtn = document.getElementById('aero-settings-save');
+    const statusEl = document.getElementById('aero-settings-status');
+    if (saveBtn) saveBtn.disabled = true;
+    if (statusEl) {
+      statusEl.className = 'aero-save-status';
+      statusEl.innerHTML = '<span>All changes saved</span>';
+    }
+    switchSettingsTab(initialTab || 'general');
+    modal.hidden = false;
+    if (window.AeroUI) window.AeroUI.refreshIcons(modal);
+  }
+  window.openAppSettingsModal = openAppSettingsModal;
+
+  function closeAppSettingsModal() {
+    const modal = document.getElementById('aero-settings-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  async function saveAppSettingsModal() {
+    const { valid, vals, errs } = validateSettingsForm();
+    if (!valid) {
+      const first = errs[0];
+      switchSettingsTab(first.tab);
+      const inp = document.getElementById(first.inputId);
+      if (inp) inp.focus();
+      announcePolite(`Settings validation failed: ${first.msg}`);
+      return;
+    }
+
+    const prevBind = appSettings.apiBind;
+    const prevCtx = appSettings.n_ctx;
+    const prevNgl = appSettings.ngl;
+    const saveBtn = document.getElementById('aero-settings-save');
+    const statusEl = document.getElementById('aero-settings-status');
+    if (saveBtn) saveBtn.disabled = true;
+
+    let serverNote = '';
+    try {
+      const resp = await fetch(getApiUrl('/api/server/config'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          n_ctx: vals.n_ctx,
+          ngl: vals.ngl,
+          lan_exposed: vals.apiBind === '0.0.0.0',
+          bind_host: vals.apiBind,
+          apply_restart: false,
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        if (typeof window.syncInferenceRuntimeFromServer === 'function') {
+          window.syncInferenceRuntimeFromServer(data);
+        }
+        if (typeof window.refreshDevServerPanel === 'function') {
+          window.refreshDevServerPanel();
+        }
+      } else {
+        serverNote = ' (local saved)';
+      }
+    } catch (_) {
+      serverNote = ' (local saved)';
+    }
+
+    appSettings = { ...vals };
+    try {
+      localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(appSettings));
+    } catch (_) {}
+    applyTheme(vals.theme);
+    updateCurrentChatSettings({ temperature: vals.temperature });
+    window.__ditImageMode = Boolean(vals.ditEnabled);
+
+    lastSavedSettingsSnapshot = JSON.stringify(vals);
+    const nowTime = new Date().toLocaleTimeString([], { hour12: false });
+    const needsRestart = prevBind !== vals.apiBind || prevCtx !== vals.n_ctx || prevNgl !== vals.ngl;
+    if (statusEl) {
+      statusEl.className = 'aero-save-status is-saved';
+      statusEl.innerHTML =
+        `<span>Saved &middot; ${escapeHtml(nowTime)}${escapeHtml(serverNote)}</span>` +
+        (needsRestart ? ' <span class="aero-restart-pill">Restart recommended</span>' : '');
+    }
+    announcePolite(`Settings saved at ${nowTime}`);
+    showStudioNotice(`Settings saved (${nowTime})`);
+  }
+
+  async function openAboutModal() {
+    const modal = document.getElementById('aero-about-modal');
+    if (!modal) return;
+    modal.hidden = false;
+    const kvEl = document.getElementById('aero-about-kv');
+    const notesEl = document.getElementById('aero-about-notes');
+    try {
+      const resp = await fetch(getApiUrl('/api/system/build-info'));
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const info = await resp.json();
+      cachedBuildInfo = info;
+      const rt = info.runtime || {};
+      if (kvEl) {
+        const rows = [
+          ['Version', `v${info.version || '0.1.0'}`],
+          ['Git Commit', info.git_commit || 'unknown'],
+          ['OS / Arch', `${rt.os || 'Unknown'} ${rt.os_release || ''} (${rt.arch || ''})`],
+          ['Python / Backend', `Python ${rt.python_version || '?'} · ${rt.backend || 'llama.cpp'}`],
+          ['GPU Hardware', rt.gpu || 'CPU / Integrated GPU'],
+          ['Node Mode', rt.node_running ? String(rt.node_role || 'running') : 'idle'],
+        ];
+        kvEl.innerHTML = rows
+          .map(([k, v]) => `<span class="aero-kv-key">${escapeHtml(k)}</span><span class="aero-kv-val">${escapeHtml(v)}</span>`)
+          .join('');
+      }
+      if (notesEl) {
+        notesEl.innerHTML = info.release_notes
+          ? renderMarkdown(info.release_notes)
+          : '<p>No local release notes found in CHANGELOG.md.</p>';
+      }
+    } catch (err) {
+      if (kvEl) kvEl.innerHTML = `<span class="aero-kv-key">Status</span><span class="aero-kv-val">Build info unavailable (${escapeHtml(err.message)})</span>`;
+    }
+    if (window.AeroUI) window.AeroUI.refreshIcons(modal);
+  }
+  window.openAboutModal = openAboutModal;
+
+  function closeAboutModal() {
+    const modal = document.getElementById('aero-about-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function buildDiagnosticsMarkdown() {
+    const info = cachedBuildInfo || {};
+    const rt = info.runtime || {};
+    const clusterMode = lastClusterPayload && lastClusterPayload.connected
+      ? (isDistributedTopology() ? 'Distributed Mesh' : 'Local Pipeline')
+      : 'Offline';
+    const ua = String(navigator.userAgent || 'Unknown').replace(/\s+/g, ' ').slice(0, 140);
+    return [
+      '### AeroMESH Diagnostics',
+      `- **App Version:** v${info.version || 'unknown'} (${info.git_commit || 'unknown'})`,
+      `- **OS:** ${rt.os || 'unknown'} ${rt.os_release || ''} (${rt.arch || 'unknown'})`,
+      `- **Python / Backend:** Python ${rt.python_version || 'unknown'} / ${rt.backend || 'llama.cpp'}`,
+      `- **GPU / VRAM:** ${rt.gpu || 'CPU / Integrated GPU'}${rt.vram_total_mb ? ` (${rt.vram_total_mb} MB)` : ''}`,
+      `- **Cluster Mode:** ${clusterMode}`,
+      `- **Theme / Client:** ${appSettings.theme} · ${ua}`,
+    ].join('\n');
+  }
+
   // --- EVENT LISTENERS ---
   function setupEventListeners() {
-    elements.sidebarToggleBtn.onclick = () => {
-      elements.sidebar.classList.toggle('collapsed');
-    };
+    elements.sidebarToggleBtn.onclick = () => toggleResponsiveSidebar();
+    if (elements.sidebarCloseBtn) elements.sidebarCloseBtn.onclick = () => toggleResponsiveSidebar();
+    document.addEventListener('click', (e) => {
+      if (e.target.closest('.aero-mobile-menu-btn')) {
+        toggleResponsiveSidebar();
+        return;
+      }
+      if (window.innerWidth <= 760 && e.target.closest('#sidebar .workspace-nav-btn, #sidebar #btn-new-chat')) {
+        if (elements.sidebar) elements.sidebar.classList.add('collapsed');
+        if (elements.sidebarBackdrop) elements.sidebarBackdrop.classList.remove('is-open');
+      }
+    });
+    if (elements.sidebarBackdrop) {
+      elements.sidebarBackdrop.onclick = () => {
+        if (elements.sidebar) elements.sidebar.classList.add('collapsed');
+        elements.sidebarBackdrop.classList.remove('is-open');
+      };
+    }
+    window.addEventListener('resize', syncResponsiveSidebar);
+
+    if (window.AeroUI) {
+      window.AeroUI.initActionMenu(
+        document.getElementById('chat-more-btn'),
+        document.getElementById('chat-more-menu')
+      );
+    }
+    if (elements.btnChatNewPrimary) elements.btnChatNewPrimary.onclick = () => createNewChat();
+    if (elements.btnChatClearCurrent) {
+      elements.btnChatClearCurrent.onclick = () => {
+        const chat = getCurrentChat();
+        if (!chat) return;
+        if (activeStreams.has(chat.id)) stopChatGeneration(chat.id);
+        chat.messages = [];
+        saveConversations();
+        renderMessages();
+        showStudioNotice('Cleared messages in current chat.');
+      };
+    }
+    if (elements.btnChatOpenAppSettings) elements.btnChatOpenAppSettings.onclick = () => openAppSettingsModal();
+    if (elements.btnOpenAppSettings) elements.btnOpenAppSettings.onclick = () => openAppSettingsModal();
+    if (elements.btnOpenAbout) elements.btnOpenAbout.onclick = () => openAboutModal();
+
+    const setClose = document.getElementById('aero-settings-close');
+    const setCancel = document.getElementById('aero-settings-cancel');
+    const setSave = document.getElementById('aero-settings-save');
+    const setForm = document.getElementById('aero-settings-form');
+    const setModal = document.getElementById('aero-settings-modal');
+    if (setClose) setClose.onclick = closeAppSettingsModal;
+    if (setCancel) setCancel.onclick = closeAppSettingsModal;
+    if (setModal) setModal.addEventListener('click', (e) => { if (e.target === setModal) closeAppSettingsModal(); });
+    if (setSave) setSave.onclick = () => saveAppSettingsModal();
+    if (setForm) {
+      setForm.addEventListener('input', () => {
+        updateSettingsDirtyState();
+        validateSettingsForm();
+      });
+      setForm.addEventListener('change', () => {
+        updateSettingsDirtyState();
+        validateSettingsForm();
+      });
+    }
+    document.querySelectorAll('.aero-settings-tab').forEach((btn) => {
+      btn.addEventListener('click', () => switchSettingsTab(btn.getAttribute('data-settings-tab')));
+    });
+    const addFolderBtn = document.getElementById('set-add-folder-btn');
+    if (addFolderBtn) {
+      addFolderBtn.addEventListener('click', async () => {
+        const inp = document.getElementById('set-link-folder');
+        const err = document.getElementById('err-set-link-folder');
+        const path = (inp?.value || '').trim();
+        if (!path) {
+          if (inp) inp.setAttribute('aria-invalid', 'true');
+          if (err) err.textContent = 'Enter a folder path to link.';
+          return;
+        }
+        try {
+          const resp = await fetch(getApiUrl('/api/models/paths'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'add', path }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          if (inp) { inp.value = ''; inp.removeAttribute('aria-invalid'); }
+          if (err) err.textContent = '';
+          if (typeof window.refreshModelHub === 'function') window.refreshModelHub();
+          openAppSettingsModal('storage');
+          showStudioNotice('Linked model folder.');
+        } catch (e) {
+          if (inp) inp.setAttribute('aria-invalid', 'true');
+          if (err) err.textContent = e.message || 'Could not link folder.';
+        }
+      });
+    }
+
+    const aboutClose = document.getElementById('aero-about-close');
+    const aboutDone = document.getElementById('aero-about-done');
+    const aboutModal = document.getElementById('aero-about-modal');
+    const copyBuildBtn = document.getElementById('aero-copy-build-btn');
+    if (aboutClose) aboutClose.onclick = closeAboutModal;
+    if (aboutDone) aboutDone.onclick = closeAboutModal;
+    if (aboutModal) aboutModal.addEventListener('click', (e) => { if (e.target === aboutModal) closeAboutModal(); });
+    if (copyBuildBtn) {
+      copyBuildBtn.onclick = async () => {
+        const md = buildDiagnosticsMarkdown();
+        try {
+          await navigator.clipboard.writeText(md);
+        } catch (_) {
+          const ta = document.createElement('textarea');
+          ta.value = md;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand('copy'); } catch (_) {}
+          document.body.removeChild(ta);
+        }
+        copyBuildBtn.innerHTML = '<i data-lucide="check" style="width: 14px; height: 14px;"></i><span>Copied!</span>';
+        if (window.AeroUI) window.AeroUI.refreshIcons(copyBuildBtn);
+        setTimeout(() => {
+          copyBuildBtn.innerHTML = '<i data-lucide="copy" style="width: 14px; height: 14px;"></i><span>Copy build info</span>';
+          if (window.AeroUI) window.AeroUI.refreshIcons(copyBuildBtn);
+        }, 1800);
+      };
+    }
 
     elements.btnNewChat.onclick = () => createNewChat();
     elements.btnClearAll.onclick = () => clearAllChats();
@@ -2084,6 +2708,16 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
+        const aboutM = document.getElementById('aero-about-modal');
+        if (aboutM && !aboutM.hidden) {
+          closeAboutModal();
+          return;
+        }
+        const setM = document.getElementById('aero-settings-modal');
+        if (setM && !setM.hidden) {
+          closeAppSettingsModal();
+          return;
+        }
         if (elements.infDrawer && elements.infDrawer.classList.contains('open')) {
           closeInferenceDrawer();
           return;

@@ -21,6 +21,8 @@
     confirmRotate: false,
     confirmUnpairId: null,
     joining: false,
+    peerSort: { key: 'name', dir: 'asc' },
+    peerFilter: '',
   };
 
   function getApiUrl(path) {
@@ -47,7 +49,18 @@
     dom.view = document.getElementById('cluster-pair-view');
 
     dom.keyFingerprint = document.getElementById('cp-key-fingerprint');
+    dom.statusBadge = document.getElementById('cp-status-badge');
+    dom.primaryPairBtn = document.getElementById('cp-primary-pair-btn');
+    dom.moreBtn = document.getElementById('cp-more-btn');
+    dom.moreMenu = document.getElementById('cp-more-menu');
+    dom.healthMenuBtn = document.getElementById('cp-health-menu-btn');
+    dom.copyJoinCmdBtn = document.getElementById('cp-copy-join-cmd-btn');
     dom.localIps = document.getElementById('cp-local-ips');
+    dom.peersFilterInput = document.getElementById('cp-peers-filter-input');
+    dom.peersTableWrap = document.getElementById('cp-peers-table-wrap');
+    dom.peersTable = document.getElementById('cp-peers-table');
+    dom.peersTbody = document.getElementById('cp-peers-tbody');
+    dom.peersEmpty = document.getElementById('cp-peers-empty');
     dom.transportBadge = document.getElementById('cp-transport-badge');
     dom.rotateBtn = document.getElementById('cp-rotate-btn');
     dom.refreshBtn = document.getElementById('cp-refresh-btn');
@@ -219,7 +232,160 @@
     }
 
     renderPairedPeers(Array.isArray(st.paired_peers) ? st.paired_peers : [], Array.isArray(st.local_models) ? st.local_models : []);
+    updateClusterHeaderBadge(st);
     syncTimers(isActive);
+  }
+
+  function resolvePeerInfo(p) {
+    const peerCheck = (state.modelReport && Array.isArray(state.modelReport.peers))
+      ? state.modelReport.peers.find((pc) => pc.id === p.id || pc.worker_endpoint === p.worker_endpoint)
+      : null;
+    const activeJob = (state.syncJobs || []).find(
+      (j) => (j.peer_id === p.id || j.peer_host === p.wifi_ip || j.peer_host === p.tailscale_ip) &&
+             (j.status === 'syncing' || j.status === 'queued')
+    );
+    const synced = p.secret_synced !== false;
+    let rawState = 'offline';
+    let statusDetail = 'Status not polled yet — click Run health check';
+
+    if (activeJob) {
+      rawState = 'loading';
+      statusDetail = `Syncing ${activeJob.filename || 'model'} (${Number(activeJob.percent || 0).toFixed(0)}%)`;
+    } else if (peerCheck) {
+      if (peerCheck.status === 'online') {
+        rawState = synced ? 'ready' : 'failed';
+        statusDetail = synced
+          ? `Online on :${peerCheck.sync_port || 50054}${peerCheck.rtt_ms != null ? ` · ${peerCheck.rtt_ms} ms` : ''}`
+          : 'Cluster key changed — re-pair worker';
+      } else if (peerCheck.status === 'auth_mismatch' || peerCheck.status === 'integrity_error' || peerCheck.status === 'unsupported_sync_protocol') {
+        rawState = 'failed';
+        statusDetail = peerCheck.error || 'Authentication or protocol error';
+      } else {
+        rawState = 'offline';
+        statusDetail = peerCheck.error || 'Worker is offline';
+      }
+    } else if (!synced) {
+      rawState = 'failed';
+      statusDetail = 'Cluster key changed — re-pair worker';
+    }
+
+    const vramTotalMb = Number((peerCheck && peerCheck.vram_total_mb) || p.vram_total_mb || 0);
+    const vramFreeMb = Number((peerCheck && peerCheck.vram_free_mb) || p.vram_free_mb || 0);
+    const vramUsedMb = vramTotalMb > 0 && vramFreeMb >= 0 ? Math.max(0, vramTotalMb - vramFreeMb) : 0;
+    const rttMs = peerCheck && peerCheck.rtt_ms != null && Number.isFinite(Number(peerCheck.rtt_ms))
+      ? Number(peerCheck.rtt_ms)
+      : null;
+
+    return {
+      peerCheck,
+      activeJob,
+      synced,
+      rawState,
+      statusDetail,
+      vramTotalMb,
+      vramFreeMb,
+      vramUsedMb,
+      rttMs,
+    };
+  }
+
+  function updateClusterHeaderBadge(st) {
+    if (!window.AeroUI || !dom.statusBadge || !st) return;
+    const peers = Array.isArray(st.paired_peers) ? st.paired_peers : [];
+    const sess = st.session;
+    const activeTransfer = (state.syncJobs || []).some((j) => j.status === 'syncing' || j.status === 'queued');
+    if (state.checkingModels || activeTransfer || (sess && sess.active)) {
+      window.AeroUI.patchStatusBadge(dom.statusBadge, 'loading', {
+        tooltip: activeTransfer ? 'Model sync in progress' : (state.checkingModels ? 'Checking cluster peers…' : 'Pairing session active'),
+      });
+      return;
+    }
+    const checks = state.modelReport && Array.isArray(state.modelReport.peers) ? state.modelReport.peers : [];
+    const hasFailed = checks.some((c) => c.status === 'auth_mismatch' || c.status === 'integrity_error' || c.status === 'unsupported_sync_protocol');
+    const hasOnline = checks.some((c) => c.status === 'online');
+    if (hasFailed) {
+      window.AeroUI.patchStatusBadge(dom.statusBadge, 'failed', { tooltip: 'One or more peers failed key/integrity check' });
+    } else if (hasOnline || peers.some((p) => p.secret_synced !== false)) {
+      window.AeroUI.patchStatusBadge(dom.statusBadge, hasOnline ? 'ready' : 'offline', {
+        tooltip: hasOnline ? `${checks.filter((c) => c.status === 'online').length} paired worker(s) online` : `${peers.length} paired peer(s) saved`,
+      });
+    } else {
+      window.AeroUI.patchStatusBadge(dom.statusBadge, 'offline', { tooltip: 'No paired workers online yet' });
+    }
+  }
+
+  function buildWorkerDrawerContent(p, info) {
+    const peerModels = Array.isArray(p.models) ? p.models : [];
+    const events = (info.peerCheck && Array.isArray(info.peerCheck.connection_events) && info.peerCheck.connection_events.length)
+      ? info.peerCheck.connection_events
+      : (Array.isArray(p.connection_events) ? p.connection_events : []);
+
+    const vramStr = info.vramTotalMb > 0
+      ? (info.vramUsedMb > 0
+        ? `${(info.vramUsedMb / 1024).toFixed(1)} / ${(info.vramTotalMb / 1024).toFixed(1)} GB`
+        : `${(info.vramTotalMb / 1024).toFixed(1)} GB total`)
+      : 'Not reported';
+
+    const eventsHtml = events.length > 0
+      ? `<ul class="aero-event-list">${events.map((ev) => {
+          const tsStr = ev.ts ? new Date(Number(ev.ts) * 1000).toLocaleTimeString([], { hour12: false }) : '--:--:--';
+          return `<li class="aero-event-item"><span class="aero-event-time">${esc(tsStr)}</span><span>${esc(ev.detail || ev.kind || 'event')}</span></li>`;
+        }).join('')}</ul>`
+      : '<div class="aero-field-hint">No recent connection events recorded in this gateway session yet. Click Run health check to probe live heartbeat.</div>';
+
+    const modelsHtml = peerModels.length > 0
+      ? `<div class="aero-field-hint">${peerModels.slice(0, 8).map((m) => `<code>${esc(m)}</code>`).join(' · ')}</div>`
+      : '<div class="aero-field-hint">No GGUF models reported yet.</div>';
+
+    return `
+      <div class="aero-drawer-section">
+        <div class="aero-drawer-sec-title">Worker Hardware &amp; Endpoint</div>
+        <div class="aero-kv-list">
+          <span class="aero-kv-key">Endpoint</span><span class="aero-kv-val" style="font-family:monospace;">${esc(p.worker_endpoint || '—')}</span>
+          <span class="aero-kv-key">GPU</span><span class="aero-kv-val">${esc(p.gpu || 'GPU / CPU')}</span>
+          <span class="aero-kv-key">Live VRAM</span><span class="aero-kv-val">${esc(vramStr)}</span>
+          <span class="aero-kv-key">Latency (RTT)</span><span class="aero-kv-val">${info.rttMs != null ? `${info.rttMs.toFixed(1)} ms` : '—'}</span>
+          <span class="aero-kv-key">Cluster Key</span><span class="aero-kv-val" style="font-family:monospace;">${esc(p.cluster_fingerprint || 'UNSET')}</span>
+          <span class="aero-kv-key">Disk Free</span><span class="aero-kv-val">${esc((info.peerCheck && info.peerCheck.disk_free_label) || p.disk_free_label || '—')}</span>
+        </div>
+      </div>
+      <div class="aero-drawer-section">
+        <div class="aero-drawer-sec-title">Assigned Layers &amp; Models</div>
+        <div class="aero-kv-list" style="margin-bottom:6px;">
+          <span class="aero-kv-key">Assigned Layers</span><span class="aero-kv-val">${esc(p.assigned_layers || 'Dynamic stage split on coordinator start')}</span>
+        </div>
+        ${modelsHtml}
+      </div>
+      <div class="aero-drawer-section">
+        <div class="aero-drawer-sec-title">Recent Connection Events</div>
+        ${eventsHtml}
+      </div>
+    `;
+  }
+
+  function openWorkerDetailsDrawer(p, triggerEl) {
+    if (!window.AeroUI || !window.AeroUI.drawer || !p) return;
+    const info = resolvePeerInfo(p);
+    window.AeroUI.drawer.open({
+      id: p.id,
+      scope: 'worker',
+      title: p.node_name || 'Cluster Node',
+      subtitle: p.worker_endpoint || '',
+      badgeHtml: window.AeroUI.renderStatusBadge(info.rawState, { tooltip: info.statusDetail }),
+      sectionsHtml: buildWorkerDrawerContent(p, info),
+      footerHtml: `<button type="button" class="mh-btn mh-btn-primary mh-btn-sm" data-worker-use>Use as Worker</button>`,
+      triggerEl,
+      onMount: (panel) => {
+        const useBtn = panel.querySelector('[data-worker-use]');
+        if (useBtn) {
+          useBtn.onclick = () => {
+            if (typeof window.openRoleModalWithPeer === 'function') {
+              window.openRoleModalWithPeer(p.worker_endpoint || '');
+            }
+          };
+        }
+      },
+    });
   }
 
   function renderPairedPeers(peers, localModels) {
@@ -232,71 +398,231 @@
         dom.navPairCount.style.display = 'none';
       }
     }
-    if (!dom.peersList) return;
+    if (!dom.peersTableWrap || !dom.peersTbody || !dom.peersEmpty || !window.AeroUI) return;
 
     if (peers.length === 0) {
-      dom.peersList.innerHTML = `
-        <div class="mh-empty-state">
-          No paired nodes yet. Click <strong>Start Pairing Session</strong> on your Coordinator PC, then join from your second PC with the 6-digit code.
-        </div>
-      `;
+      dom.peersTableWrap.hidden = true;
+      dom.peersEmpty.hidden = false;
+      dom.peersEmpty.innerHTML = '';
+      dom.peersEmpty.appendChild(window.AeroUI.renderEmptyState({
+        icon: 'link-2',
+        title: 'No cluster workers paired yet',
+        description: 'Pair another PC over Wi-Fi LAN or Tailscale to pool GPU VRAM and run multi-node layer inference.',
+        primaryAction: {
+          label: 'Pair a worker',
+          onClick: () => {
+            if (dom.startHostBtn && dom.hostIdle && dom.hostIdle.style.display !== 'none') {
+              dom.startHostBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              dom.startHostBtn.focus();
+            }
+          },
+        },
+      }));
       return;
     }
 
-    dom.peersList.innerHTML = peers.map((p) => {
-      const synced = p.secret_synced !== false;
-      const peerModels = Array.isArray(p.models) ? p.models : [];
-      const shared = Array.isArray(p.shared_models)
-        ? p.shared_models
-        : peerModels.filter((m) => localModels.includes(m));
-      const peerCheck = (state.modelReport && Array.isArray(state.modelReport.peers))
-        ? state.modelReport.peers.find((pc) => pc.id === p.id || pc.worker_endpoint === p.worker_endpoint)
-        : null;
-      let modelNote = shared.length > 0
-        ? `${shared.length} matching GGUF ${shared.length === 1 ? 'model' : 'models'} ready`
-        : (peerModels.length > 0
-          ? `0 matching models (peer has ${peerModels.length})`
-          : 'No GGUF models reported yet');
-      if (peerCheck && peerCheck.status === 'online' && Array.isArray(state.modelReport.models)) {
-        const verifiedForPeer = state.modelReport.models.filter((m) =>
-          Array.isArray(m.nodes) && m.nodes.some((n) => (n.peer_id === peerCheck.id || n.host === peerCheck.host) && n.state === 'verified')
-        ).length;
-        const mismatchForPeer = state.modelReport.models.filter((m) =>
-          Array.isArray(m.nodes) && m.nodes.some((n) => (n.peer_id === peerCheck.id || n.host === peerCheck.host) && n.state === 'mismatch')
-        ).length;
-        modelNote = `${verifiedForPeer} hash-verified ${verifiedForPeer === 1 ? 'model' : 'models'}${mismatchForPeer > 0 ? ` (${mismatchForPeer} mismatch)` : ''}`;
+    const q = String(state.peerFilter || '').trim().toLowerCase();
+    const filtered = q
+      ? peers.filter((p) => `${p.node_name || ''} ${p.gpu || ''} ${p.worker_endpoint || ''}`.toLowerCase().includes(q))
+      : peers;
+
+    if (filtered.length === 0) {
+      dom.peersTableWrap.hidden = true;
+      dom.peersEmpty.hidden = false;
+      dom.peersEmpty.innerHTML = '';
+      dom.peersEmpty.appendChild(window.AeroUI.renderEmptyState({
+        icon: 'search-x',
+        title: 'No workers match your filter',
+        description: `No paired workers matched "${state.peerFilter}".`,
+        primaryAction: {
+          label: 'Clear filters',
+          onClick: () => {
+            state.peerFilter = '';
+            if (dom.peersFilterInput) {
+              dom.peersFilterInput.value = '';
+              dom.peersFilterInput.focus();
+            }
+            renderPairedPeers(peers, localModels);
+          },
+        },
+      }));
+      return;
+    }
+
+    dom.peersEmpty.hidden = true;
+    dom.peersEmpty.innerHTML = '';
+    dom.peersTableWrap.hidden = false;
+
+    const enriched = filtered.map((p) => ({ p, info: resolvePeerInfo(p) }));
+    const getters = {
+      name: (item) => item.p.node_name || item.p.worker_endpoint || '',
+      status: (item) => item.info.rawState,
+      vram: (item) => item.info.vramTotalMb,
+      latency: (item) => (item.info.rttMs != null ? item.info.rttMs : 999999),
+    };
+    const sorted = window.AeroUI.sortItems(enriched, state.peerSort, getters, (item) => item.p.id || item.p.worker_endpoint);
+
+    const findSyncCandidate = (p) => {
+      if (!state.modelReport || !Array.isArray(state.modelReport.models)) return null;
+      for (const m of state.modelReport.models) {
+        if (!m.local_present || !Array.isArray(m.nodes)) continue;
+        const target = m.nodes.find((n) => (n.peer_id === p.id || n.host === (p.wifi_ip || '')) && (n.state === 'missing_on_peer' || n.state === 'mismatch'));
+        if (target) return { model: m.name, target };
       }
-      const syncClass = synced ? 'cp-sync-ok' : 'cp-sync-warn';
-      const syncText = synced ? 'Secret Synced' : 'Key Changed — Re-Pair';
-      const isConfirming = state.confirmUnpairId === p.id;
+      return null;
+    };
 
-      const syncStatusNote = peerCheck
-        ? (peerCheck.status === 'online'
-          ? `Sync :${peerCheck.sync_port || 50054} Online${peerCheck.rtt_ms != null ? ` (${peerCheck.rtt_ms}ms)` : ''}${peerCheck.disk_free_label ? ` · ${peerCheck.disk_free_label} free` : ''}`
-          : (peerCheck.status === 'auth_mismatch' ? 'Cluster Key Mismatch' : 'Sync Offline'))
-        : (p.disk_free_label ? `${p.disk_free_label} free` : '');
-
-      return `
-        <div class="mh-row">
-          <div class="mh-row-main">
-            <div class="mh-row-title">${esc(p.node_name || 'Cluster Node')}</div>
-            <div class="mh-row-meta">
-              <span class="${syncClass}">${esc(syncText)}</span>
-              <span>&middot;</span>
-              <span>${esc(p.gpu || 'GPU / CPU')}</span>
-              <span>&middot;</span>
-              <span>${esc(modelNote)}</span>
-              ${syncStatusNote ? `<span>&middot;</span><span>${esc(syncStatusNote)}</span>` : ''}
-            </div>
-            <div class="mh-row-path">Worker: ${esc(p.worker_endpoint || '')} &middot; Key: ${esc(p.cluster_fingerprint || 'UNSET')}</div>
+    const createWorkerRow = () => {
+      const tr = document.createElement('tr');
+      tr.className = 'aero-row-clickable';
+      tr.tabIndex = 0;
+      tr.innerHTML = `
+        <td class="aero-col-name">
+          <div class="aero-cell-primary">
+            <span class="aero-ellipsis" data-field="name" tabindex="0"></span>
+            <span class="aero-subcell" data-field="sub"></span>
           </div>
-          <div class="mh-row-actions">
-            <button class="mh-btn mh-btn-primary mh-btn-sm cp-use-worker-btn" type="button" data-endpoint="${esc(p.worker_endpoint || '')}">Use as Worker</button>
-            <button class="mh-btn mh-btn-danger-ghost mh-btn-sm cp-unpair-btn" type="button" data-peer-id="${esc(p.id || '')}" data-peer-name="${esc(p.node_name || '')}">${isConfirming ? 'Confirm Unpair?' : 'Unpair'}</button>
-          </div>
-        </div>
+        </td>
+        <td class="aero-col-status"><span data-field="badge"></span></td>
+        <td class="aero-col-vram aero-num"><span class="aero-metric-pill" data-field="vram"></span></td>
+        <td class="aero-col-latency aero-num"><span class="aero-metric-pill" data-field="latency"></span></td>
+        <td class="aero-col-actions"><div class="aero-table-actions" data-field="actions"></div></td>
       `;
-    }).join('');
+      tr.addEventListener('click', (e) => {
+        if (e.target.closest('button, a, input, [role="button"], .aero-tooltip-wrap')) return;
+        openWorkerDetailsDrawer(tr._peerItem, tr);
+      });
+      tr.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && e.target === tr) {
+          e.preventDefault();
+          openWorkerDetailsDrawer(tr._peerItem, tr);
+        }
+      });
+      return tr;
+    };
+
+    const patchWorkerRow = (tr, item) => {
+      const { p, info } = item;
+      tr._peerItem = p;
+      const set = window.AeroUI.setTextIfChanged;
+      const nameEl = tr.querySelector('[data-field="name"]');
+      const titleText = p.node_name || 'Cluster Node';
+      set(nameEl, titleText);
+      if (nameEl && nameEl.getAttribute('data-tooltip') !== `${titleText} (${p.worker_endpoint || ''})`) {
+        nameEl.setAttribute('data-tooltip', `${titleText} (${p.worker_endpoint || ''})`);
+        nameEl.setAttribute('title', `${titleText} (${p.worker_endpoint || ''})`);
+      }
+      set(tr.querySelector('[data-field="sub"]'), `${p.gpu || 'GPU / CPU'} · ${p.worker_endpoint || ''}`);
+
+      window.AeroUI.patchStatusBadge(tr.querySelector('[data-field="badge"]'), info.rawState, {
+        tooltip: info.statusDetail,
+      });
+
+      const vramLabel = info.vramTotalMb > 0 ? `${(info.vramTotalMb / 1024).toFixed(1)} GB` : '—';
+      set(tr.querySelector('[data-field="vram"]'), vramLabel);
+      const latLabel = info.rttMs != null ? `${info.rttMs.toFixed(1)} ms` : '—';
+      set(tr.querySelector('[data-field="latency"]'), latLabel);
+
+      const actionsEl = tr.querySelector('[data-field="actions"]');
+      if (actionsEl) {
+        const canSync = (info.rawState === 'ready') && info.synced;
+        const candidate = canSync ? findSyncCandidate(p) : null;
+        const disabledReason = info.rawState === 'loading'
+          ? 'Sync already in progress for this worker'
+          : (!info.synced || info.rawState === 'failed'
+            ? 'Cluster key mismatch — re-pair worker to sync models'
+            : (info.rawState === 'offline' ? 'Worker is offline — reconnect to sync models' : ''));
+        const isConfirm = state.confirmUnpairId === p.id;
+        const sig = `${canSync}|${Boolean(candidate)}|${disabledReason}|${isConfirm}|${p.worker_endpoint}`;
+        if (actionsEl.dataset.sig !== sig) {
+          actionsEl.dataset.sig = sig;
+          actionsEl.innerHTML = '';
+
+          if (disabledReason) {
+            const wrap = document.createElement('span');
+            wrap.className = 'aero-tooltip-wrap';
+            wrap.tabIndex = 0;
+            wrap.setAttribute('data-tooltip', disabledReason);
+            wrap.setAttribute('aria-label', `Sync disabled: ${disabledReason}`);
+            const syncBtn = document.createElement('button');
+            syncBtn.type = 'button';
+            syncBtn.className = 'mh-btn mh-btn-ghost mh-btn-sm cp-sync-worker-btn';
+            syncBtn.disabled = true;
+            syncBtn.setAttribute('aria-disabled', 'true');
+            syncBtn.textContent = 'Sync';
+            wrap.appendChild(syncBtn);
+            actionsEl.appendChild(wrap);
+          } else {
+            const syncBtn = document.createElement('button');
+            syncBtn.type = 'button';
+            syncBtn.className = 'mh-btn mh-btn-ghost mh-btn-sm cp-sync-worker-btn';
+            syncBtn.dataset.focusId = 'sync';
+            syncBtn.textContent = 'Sync';
+            syncBtn.setAttribute('data-tooltip', candidate ? `Push ${candidate.model} to ${p.node_name}` : 'Verify GGUF sync matrix for this worker');
+            syncBtn.onclick = async (e) => {
+              e.stopPropagation();
+              if (candidate) {
+                await triggerPeerModelSync({
+                  direction: 'push',
+                  model: candidate.model,
+                  peerId: candidate.target.peer_id,
+                  peerHost: candidate.target.host,
+                  syncPort: candidate.target.sync_port || 50054,
+                  peerName: candidate.target.node_name,
+                });
+              } else {
+                await runClusterModelCheck(false);
+              }
+            };
+            actionsEl.appendChild(syncBtn);
+          }
+
+          const useBtn = document.createElement('button');
+          useBtn.type = 'button';
+          useBtn.className = 'mh-btn mh-btn-primary mh-btn-sm cp-use-worker-btn';
+          useBtn.dataset.focusId = 'use';
+          useBtn.setAttribute('data-endpoint', p.worker_endpoint || '');
+          useBtn.textContent = 'Use';
+          useBtn.setAttribute('data-tooltip', 'Use as active cluster worker');
+          actionsEl.appendChild(useBtn);
+
+          const unpairBtn = document.createElement('button');
+          unpairBtn.type = 'button';
+          unpairBtn.className = 'mh-btn mh-btn-danger-ghost mh-btn-sm cp-unpair-btn';
+          unpairBtn.dataset.focusId = 'unpair';
+          unpairBtn.setAttribute('data-peer-id', p.id || '');
+          unpairBtn.setAttribute('data-peer-name', p.node_name || '');
+          unpairBtn.textContent = isConfirm ? 'Confirm?' : 'Unpair';
+          actionsEl.appendChild(unpairBtn);
+        }
+      }
+
+      if (window.AeroUI.drawer.isOpenFor('worker', p.id)) {
+        tr.classList.add('is-selected');
+        tr.setAttribute('aria-selected', 'true');
+        window.AeroUI.drawer.patch({
+          badgeHtml: window.AeroUI.renderStatusBadge(info.rawState, { tooltip: info.statusDetail }),
+          sectionsHtml: buildWorkerDrawerContent(p, info),
+        });
+      } else {
+        tr.classList.remove('is-selected');
+        tr.removeAttribute('aria-selected');
+      }
+    };
+
+    window.AeroUI.bindSortableHeaders(
+      dom.peersTable.querySelector('thead'),
+      state.peerSort,
+      () => renderPairedPeers(peers, localModels)
+    );
+    window.AeroUI.reconcileRows(
+      dom.peersTbody,
+      sorted,
+      (item) => item.p.id || item.p.worker_endpoint,
+      createWorkerRow,
+      patchWorkerRow,
+      { scrollContainer: dom.peersTableWrap }
+    );
   }
 
   function formatEta(secs) {
@@ -796,6 +1122,7 @@
   async function runClusterModelCheck(silent) {
     if (state.checkingModels) return null;
     state.checkingModels = true;
+    updateClusterHeaderBadge(state.status);
     if (dom.checkModelsBtn) {
       dom.checkModelsBtn.disabled = true;
       dom.checkModelsBtn.textContent = 'Checking Nodes...';
@@ -822,6 +1149,7 @@
       return null;
     } finally {
       state.checkingModels = false;
+      updateClusterHeaderBadge(state.status);
       if (dom.checkModelsBtn) {
         dom.checkModelsBtn.disabled = false;
         dom.checkModelsBtn.innerHTML = '<i data-lucide="shield-check" style="width: 14px; height: 14px;"></i><span>Check All Nodes</span>';
@@ -907,6 +1235,39 @@
     }
     if (dom.refreshBtn) dom.refreshBtn.addEventListener('click', () => refreshStatus());
     if (dom.rotateBtn) dom.rotateBtn.addEventListener('click', rotateClusterKey);
+    if (window.AeroUI && dom.moreBtn && dom.moreMenu) {
+      window.AeroUI.initActionMenu(dom.moreBtn, dom.moreMenu);
+    }
+    if (dom.primaryPairBtn) {
+      dom.primaryPairBtn.addEventListener('click', () => {
+        if (dom.hostIdle && dom.hostIdle.style.display !== 'none') {
+          startPairingSession();
+        } else if (dom.joinInviteInput) {
+          dom.joinInviteInput.focus();
+        }
+      });
+    }
+    if (dom.healthMenuBtn) dom.healthMenuBtn.addEventListener('click', () => runClusterModelCheck(false));
+    if (dom.copyJoinCmdBtn) {
+      dom.copyJoinCmdBtn.addEventListener('click', () => {
+        const st = state.status || {};
+        const cmd = (st.session && st.session.invite_code)
+          ? st.session.invite_code
+          : `aeromesh worker --port 50052`;
+        copyText(cmd, null, 'Copied');
+        showFeedback(`Copied join command: ${cmd}`, 'info');
+      });
+    }
+    if (dom.peersFilterInput) {
+      dom.peersFilterInput.addEventListener('input', (e) => {
+        state.peerFilter = e.target.value || '';
+        const st = state.status || {};
+        renderPairedPeers(
+          Array.isArray(st.paired_peers) ? st.paired_peers : [],
+          Array.isArray(st.local_models) ? st.local_models : []
+        );
+      });
+    }
     if (dom.startHostBtn) dom.startHostBtn.addEventListener('click', startPairingSession);
     if (dom.regenHostBtn) dom.regenHostBtn.addEventListener('click', startPairingSession);
     if (dom.stopHostBtn) dom.stopHostBtn.addEventListener('click', stopPairingSession);

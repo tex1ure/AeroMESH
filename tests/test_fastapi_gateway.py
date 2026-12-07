@@ -3181,3 +3181,26 @@ def test_pairing_inventory_legacy_v2_finish_and_discovery(monkeypatch, tmp_path)
             await srv.wait_closed()
 
     asyncio.run(_run())
+
+
+def test_system_build_info_endpoint_and_missing_changelog(client, monkeypatch, tmp_path):
+    """GET /api/system/build-info returns non-empty version/runtime and handles missing CHANGELOG."""
+    resp = client.get("/api/system/build-info")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["name"] == "AeroMESH"
+    assert isinstance(data["version"], str) and len(data["version"]) > 0
+    assert isinstance(data["git_commit"], str) and len(data["git_commit"]) > 0
+    assert "python_version" in data["runtime"]
+    assert "os" in data["runtime"]
+    assert isinstance(data["release_notes"], str)
+    assert isinstance(data["release_notes_sections"], list)
+
+    # Missing CHANGELOG.md still succeeds with fallback version and empty release_notes.
+    monkeypatch.setattr(gateway_app, "get_install_dir", lambda: str(tmp_path))
+    fallback = client.get("/api/system/build-info")
+    assert fallback.status_code == 200
+    fb_data = fallback.json()
+    assert isinstance(fb_data["version"], str) and len(fb_data["version"]) > 0
+    assert fb_data["release_notes"] == ""
+    assert fb_data["release_notes_sections"] == []

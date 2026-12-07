@@ -18,9 +18,11 @@ import secrets
 import struct
 import uuid
 from urllib.parse import urlparse, quote
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Optional
+import platform
 
 import pairing_pake
 from peer_model_sync import (
@@ -1046,6 +1048,168 @@ async def switch_model(request: Request):
             status_code=500,
             content={"status": "error", "message": "Model switch failed. Check the coordinator logs."}
         )
+
+
+_PEER_EVENT_LOG: dict = {}
+_PEER_EVENT_LOCK = threading.Lock()
+
+
+def _record_peer_event(peer_key: str, kind: str, detail: str) -> None:
+    key = str(peer_key or "").strip()
+    if not key:
+        return
+    entry = {
+        "ts": int(time.time()),
+        "kind": str(kind or "info"),
+        "detail": str(detail or ""),
+    }
+    with _PEER_EVENT_LOCK:
+        buf = _PEER_EVENT_LOG.get(key)
+        if buf is None:
+            buf = deque(maxlen=25)
+            _PEER_EVENT_LOG[key] = buf
+        buf.appendleft(entry)
+
+
+def _get_peer_events(peer_key: str) -> list:
+    key = str(peer_key or "").strip()
+    if not key:
+        return []
+    with _PEER_EVENT_LOCK:
+        buf = _PEER_EVENT_LOG.get(key)
+        return list(buf) if buf else []
+
+
+def _parse_changelog_sections(changelog_path: str, max_sections: int = 3) -> tuple[str, list]:
+    if not changelog_path or not os.path.isfile(changelog_path):
+        return "", []
+    try:
+        with open(changelog_path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+    except OSError:
+        return "", []
+
+    sections = []
+    cur_header = None
+    cur_ver = ""
+    cur_date = ""
+    cur_lines = []
+    for line in raw.splitlines():
+        m = re.match(r"^##\s+\[([^\]]+)\](?:\s*-\s*(.+))?$", line.strip())
+        if m:
+            if cur_header is not None:
+                sections.append({
+                    "version": cur_ver,
+                    "date": cur_date,
+                    "markdown": "\n".join([cur_header, *cur_lines]).strip(),
+                })
+                if len(sections) >= max_sections:
+                    break
+            cur_header = line.strip()
+            cur_ver = m.group(1).strip()
+            cur_date = (m.group(2) or "").strip()
+            cur_lines = []
+        elif cur_header is not None:
+            if line.strip() == "---":
+                continue
+            cur_lines.append(line)
+
+    if cur_header is not None and len(sections) < max_sections:
+        sections.append({
+            "version": cur_ver,
+            "date": cur_date,
+            "markdown": "\n".join([cur_header, *cur_lines]).strip(),
+        })
+
+    combined = "\n\n".join(s["markdown"] for s in sections if s.get("markdown"))
+    return combined, sections
+
+
+def _parse_toml_version(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+        return m.group(1).strip() if m else ""
+    except OSError:
+        return ""
+
+
+def _read_git_commit_short(repo_dir: str) -> str:
+    for env_key in ("AEROMESH_GIT_COMMIT", "GIT_COMMIT", "GITHUB_SHA"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val[:12]
+    try:
+        creationflags = 0x08000000 if sys.platform == "win32" else 0
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()[:12]
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _collect_build_info() -> dict:
+    root_dir = get_install_dir()
+    changelog_md, release_sections = _parse_changelog_sections(
+        os.path.join(root_dir, "CHANGELOG.md"),
+        max_sections=3,
+    )
+    pkg_ver = _parse_toml_version(os.path.join(root_dir, "pyproject.toml"))
+    cargo_ver = _parse_toml_version(os.path.join(root_dir, "Cargo.toml"))
+    changelog_ver = release_sections[0]["version"].lstrip("v") if release_sections else ""
+    version = changelog_ver or pkg_ver or cargo_ver or getattr(app, "version", "0.1.0") or "0.1.0"
+
+    hw = {}
+    try:
+        hw = detect_local_hardware() or {}
+    except Exception:
+        hw = {}
+    gpu_summary = str(hw.get("gpu_name") or get_gpu_summary() or "CPU / Integrated GPU")
+    vram_total_mb = int(hw.get("vram_total_mb") or 0)
+    cuda_available = vram_total_mb > 0 or any(
+        tok in gpu_summary.lower() for tok in ("nvidia", "rtx", "gtx", "tesla", "quadro", "cuda")
+    )
+
+    with node_manager.lock:
+        active_role = node_manager.role
+        node_running = node_manager.is_running()
+
+    return {
+        "name": "AeroMESH",
+        "version": version,
+        "package_version": pkg_ver or cargo_ver or version,
+        "git_commit": _read_git_commit_short(root_dir),
+        "runtime": {
+            "os": platform.system(),
+            "os_release": platform.release(),
+            "arch": platform.machine(),
+            "python_version": platform.python_version(),
+            "backend": "CUDA + llama.cpp" if cuda_available else "CPU + llama.cpp",
+            "cuda_available": bool(cuda_available),
+            "gpu": gpu_summary,
+            "vram_total_mb": vram_total_mb,
+            "node_role": active_role,
+            "node_running": bool(node_running),
+        },
+        "release_notes": changelog_md,
+        "release_notes_sections": release_sections,
+    }
+
+
+@app.get("/api/system/build-info", dependencies=[Depends(verify_gateway_access)])
+async def system_build_info():
+    return JSONResponse(status_code=200, content=_collect_build_info())
 
 
 @app.get("/api/cluster/status", dependencies=[Depends(verify_gateway_access)])
@@ -3059,17 +3223,34 @@ def _list_model_library() -> dict:
                     seen_real_files.add(real_file)
                     st = entry.stat()
                     count += 1
-                    models.append({
+                    quant = _extract_quant_tag(fname)
+                    model_item = {
                         "name": fname,
                         "path": entry.path,
                         "directory": d,
                         "size_bytes": st.st_size,
                         "size_label": _format_bytes(st.st_size),
                         "kind": kind,
-                        "quant": _extract_quant_tag(fname),
+                        "quant": quant,
                         "managed": real_file.startswith(primary_real + os.sep),
                         "modified_ts": int(st.st_mtime),
-                    })
+                    }
+                    if kind == "llm":
+                        try:
+                            spec = build_model_spec(
+                                fname,
+                                size_bytes=st.st_size,
+                                quant_hint=quant,
+                                file_path=entry.path,
+                            )
+                            model_item["architecture"] = spec.get("architecture") or ""
+                            model_item["context_length"] = int(spec.get("context_length") or 0)
+                            model_item["layer_count"] = int(spec.get("layers") or 0)
+                            model_item["params_b"] = spec.get("params_b")
+                            model_item["vram_est_mb"] = int(spec.get("weights_mb") or 0)
+                        except Exception:
+                            pass
+                    models.append(model_item)
             except OSError:
                 pass
 
@@ -4757,6 +4938,11 @@ class ClusterPairingManager:
             item = dict(p)
             item["shared_models"] = shared
             item["secret_synced"] = (p.get("cluster_fingerprint") == fp and fp != "UNSET")
+            peer_key = str(item.get("id") or item.get("worker_endpoint") or "")
+            events = _get_peer_events(peer_key) or _get_peer_events(str(item.get("worker_endpoint") or ""))
+            if not events and item.get("paired_at"):
+                events = [{"ts": int(item["paired_at"]), "kind": "paired", "detail": f"Paired ({item.get('worker_endpoint') or peer_key})"}]
+            item["connection_events"] = events
             peers_out.append(item)
 
         return {
@@ -5244,6 +5430,11 @@ async def cluster_models_check(request: Request):
                 updated["last_seen_at"] = int(time.time())
                 upsert_paired_peer(updated)
 
+            _record_peer_event(
+                t["id"],
+                "online",
+                f"Heartbeat OK on :{manifest.get('sync_port') or t['sync_port']}" + (f" ({manifest.get('rtt_ms')}ms)" if manifest.get("rtt_ms") is not None else ""),
+            )
             return {
                 "id": t["id"],
                 "node_name": manifest.get("node_name") or t["node_name"],
@@ -5255,14 +5446,18 @@ async def cluster_models_check(request: Request):
                 "error_code": "",
                 "rtt_ms": manifest.get("rtt_ms"),
                 "gpu": manifest.get("gpu") or "",
+                "vram_total_mb": int(manifest.get("vram_total_mb") or 0),
+                "vram_free_mb": int(manifest.get("vram_free_mb") or 0),
                 "disk_free_bytes": int(manifest.get("disk_free_bytes") or 0),
                 "disk_free_label": str(manifest.get("disk_free_label") or ""),
                 "cluster_fingerprint": str(manifest.get("cluster_fingerprint") or ""),
                 "transport_scope": str(manifest.get("transport_scope") or ""),
                 "protocol_version": int(manifest.get("protocol_version") or SYNC_PROTOCOL_NUM_VERSION),
                 "models": peer_models,
+                "connection_events": _get_peer_events(t["id"]),
             }
         except SyncProtocolError as exc:
+            _record_peer_event(t["id"], "error", f"Protocol error: {exc}")
             return {
                 "id": t["id"],
                 "node_name": t["node_name"],
@@ -5273,8 +5468,10 @@ async def cluster_models_check(request: Request):
                 "error_code": "unsupported_sync_protocol",
                 "error": str(exc),
                 "models": [],
+                "connection_events": _get_peer_events(t["id"]),
             }
         except SyncIntegrityError as exc:
+            _record_peer_event(t["id"], "error", f"Integrity check failed: {exc}")
             return {
                 "id": t["id"],
                 "node_name": t["node_name"],
@@ -5285,8 +5482,10 @@ async def cluster_models_check(request: Request):
                 "error_code": "sync_integrity_failed",
                 "error": str(exc),
                 "models": [],
+                "connection_events": _get_peer_events(t["id"]),
             }
         except PermissionError as exc:
+            _record_peer_event(t["id"], "auth_mismatch", "Cluster key mismatch")
             return {
                 "id": t["id"],
                 "node_name": t["node_name"],
@@ -5297,8 +5496,10 @@ async def cluster_models_check(request: Request):
                 "error_code": "sync_auth_failed",
                 "error": str(exc),
                 "models": [],
+                "connection_events": _get_peer_events(t["id"]),
             }
         except Exception as exc:
+            _record_peer_event(t["id"], "offline", f"Unreachable on :{t['sync_port']}")
             return {
                 "id": t["id"],
                 "node_name": t["node_name"],
@@ -5309,6 +5510,7 @@ async def cluster_models_check(request: Request):
                 "error_code": getattr(exc, "code", "") or "sync_offline",
                 "error": f"Sync daemon unreachable on {t['host']}:{t['sync_port']} ({exc})",
                 "models": [],
+                "connection_events": _get_peer_events(t["id"]),
             }
 
     peer_checks = list(await asyncio.gather(*(_query_one(t) for t in targets))) if targets else []

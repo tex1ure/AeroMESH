@@ -68,6 +68,40 @@
   /* Physics Transitions */
   --spring-bounce: all 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
   --smooth-fast: all 0.18s cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Shared Semantic & Cross-Theme Bridge Tokens (mirrors liquid_glass.css) */
+  --accent: var(--accent-orange);
+  --status-ready: #22c55e;
+  --status-loading: #f59e0b;
+  --status-offline: #94a3b8;
+  --status-failed: #ef4444;
+  --Bg-Primary: var(--bg-app);
+  --Bg-Secondary: var(--bg-surface);
+  --Bg-Tertiary: var(--bg-surface-elevated);
+  --Bg-Quaternary: var(--bg-surface-hover);
+  --Bg-GroundPC: var(--bg-sidebar);
+  --BgGp-Primary: var(--bg-inset);
+  --BgGp-Secondary: var(--bg-surface);
+  --Labels-Primary: var(--text-main);
+  --Labels-Secondary: var(--text-muted);
+  --Labels-Tertiary: var(--text-dim);
+  --Labels-Quaternary: #52525b;
+  --Fills-F0: var(--bg-inset);
+  --Fills-F1: rgba(255, 255, 255, 0.05);
+  --Fills-F2: rgba(255, 255, 255, 0.09);
+  --Fills-F3: var(--bg-surface-hover);
+  --Fills-F4: rgba(255, 255, 255, 0.22);
+  --Separators-S1: rgba(255, 255, 255, 0.08);
+  --Separators-S2: rgba(255, 255, 255, 0.16);
+  --Separators-S3: rgba(255, 255, 255, 0.24);
+  --Colors-KMBlue: var(--accent-orange);
+  --Colors-KMBlue-hover: var(--accent-orange-hover);
+  --Colors-KMBlue10: var(--accent-orange-dim);
+  --Colors-KMBlue25: rgba(229, 130, 68, 0.28);
+  --Colors-PositiveGreen: var(--accent-mint);
+  --Colors-PositiveGreen-dim: var(--accent-mint-dim);
+  --Colors-Red: var(--accent-coral);
+  --Colors-Orange: var(--accent-amber);
 }
 
 /* ==========================================================================
@@ -239,10 +273,14 @@ body::after {
   font-size: 13.5px;
   font-weight: 600;
   cursor: pointer;
-  outline: none;
   user-select: none;
   transition: var(--spring-bounce);
   text-decoration: none;
+}
+
+.clay-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .clay-btn:hover {
@@ -295,11 +333,14 @@ body::after {
 .recessed-search input {
   background: transparent;
   border: none;
-  outline: none;
   color: var(--text-main);
   font-size: 13px;
   width: 100%;
   font-family: inherit;
+}
+
+.recessed-search input:focus {
+  outline: none;
 }
 
 .recessed-search input::placeholder {
@@ -1116,7 +1157,6 @@ body::after {
   flex: 1;
   background: transparent;
   border: none;
-  outline: none;
   color: var(--text-main);
   font-size: 14.5px;
   line-height: 1.5;
@@ -1125,6 +1165,10 @@ body::after {
   min-height: 24px;
   font-family: inherit;
   padding: 4px 0;
+}
+
+#chat-input:focus {
+  outline: none;
 }
 
 #chat-input::placeholder {

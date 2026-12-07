@@ -103,14 +103,18 @@
           onerror="window.__loadCdnFallback('script',{src:'https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js',integrity:'sha384-+VBxd3r6XgURycqtZ117nYw44OOcIax56Z4dCRWbxyPt0Koah1uHoK0o4+/RRE05',crossorigin:'anonymous',referrerpolicy:'no-referrer'})"></script>
 
   <!-- AeroMESH Kimi Desktop Design System -->
-  <link rel="stylesheet" href="/static/css/liquid_glass.css?v=kimi12">
+  <link id="theme-stylesheet" rel="stylesheet" href="/static/css/liquid_glass.css?v=kimi12">
+  <link rel="stylesheet" href="/static/css/ui_polish.css?v=4">
 </head>
 <body>
 
 <!-- Interactive Liquid Topological Canvas -->
 <canvas id="liquid-canvas"></canvas>
+<div id="aero-sr-live" class="aero-sr-live" aria-live="polite" aria-atomic="true"></div>
 
 <div id="app-container">
+
+  <div id="aero-sidebar-backdrop" class="aero-sidebar-backdrop" aria-hidden="true"></div>
 
   <!-- ====================================================================
        COLLAPSIBLE SIDEBAR
@@ -126,35 +130,35 @@
             <div class="brand-title">AeroMESH <span class="brand-tag">P2P MESH</span></div>
           </div>
         </div>
-        <button id="sidebar-close-btn" class="toggle-sidebar-btn" title="Toggle Sidebar" style="display: none;">
-          <i data-lucide="panel-left-close"></i>
+        <button id="sidebar-close-btn" class="toggle-sidebar-btn" title="Collapse sidebar" aria-label="Collapse sidebar" data-tooltip="Collapse sidebar" style="display: none;">
+          <i data-lucide="panel-left-close" aria-hidden="true"></i>
         </button>
       </div>
 
-      <button id="btn-new-chat" class="clay-btn btn-new-chat">
-        <i data-lucide="plus" style="width: 17px; height: 17px;"></i>
+      <button id="btn-new-chat" class="clay-btn btn-new-chat" data-tooltip="New Chat (Ctrl+N)" aria-label="New Chat">
+        <i data-lucide="plus" style="width: 17px; height: 17px;" aria-hidden="true"></i>
         <span>New Chat</span>
       </button>
 
       <!-- Workspace View Switcher (Chat vs Models vs Cluster vs API Server) -->
       <div class="workspace-nav" role="tablist" aria-label="Workspace View">
-        <button id="nav-tab-chat" class="workspace-nav-btn active" role="tab" aria-selected="true" type="button">
-          <i data-lucide="message-square" style="width: 13px; height: 13px;"></i>
+        <button id="nav-tab-chat" class="workspace-nav-btn active" role="tab" aria-selected="true" type="button" aria-label="Chat workspace" data-tooltip="Chat">
+          <i data-lucide="message-square" style="width: 13px; height: 13px;" aria-hidden="true"></i>
           <span>Chat</span>
         </button>
-        <button id="nav-tab-models" class="workspace-nav-btn" role="tab" aria-selected="false" type="button">
-          <i data-lucide="hard-drive-download" style="width: 13px; height: 13px;"></i>
+        <button id="nav-tab-models" class="workspace-nav-btn" role="tab" aria-selected="false" type="button" aria-label="Model Hub workspace" data-tooltip="Model Hub">
+          <i data-lucide="hard-drive-download" style="width: 13px; height: 13px;" aria-hidden="true"></i>
           <span>Models</span>
           <span id="nav-models-dl-count" class="workspace-nav-count" style="display: none;"></span>
         </button>
-        <button id="nav-tab-cluster" class="workspace-nav-btn" role="tab" aria-selected="false" type="button">
-          <i data-lucide="link-2" style="width: 13px; height: 13px;"></i>
+        <button id="nav-tab-cluster" class="workspace-nav-btn" role="tab" aria-selected="false" type="button" aria-label="Cluster workspace" data-tooltip="Cluster">
+          <i data-lucide="link-2" style="width: 13px; height: 13px;" aria-hidden="true"></i>
           <span>Cluster</span>
           <span id="nav-cluster-pair-count" class="workspace-nav-count" style="display: none;"></span>
         </button>
-        <button id="nav-tab-api" class="workspace-nav-btn" role="tab" aria-selected="false" type="button">
-          <i data-lucide="terminal" style="width: 13px; height: 13px;"></i>
-          <span>API Server</span>
+        <button id="nav-tab-api" class="workspace-nav-btn" role="tab" aria-selected="false" type="button" aria-label="API Server workspace" data-tooltip="API Server">
+          <i data-lucide="terminal" style="width: 13px; height: 13px;" aria-hidden="true"></i>
+          <span>API</span>
         </button>
       </div>
     </div>
@@ -188,13 +192,19 @@
         </div>
       </div>
 
-      <div style="display: flex; gap: 8px;">
-        <button id="btn-open-telemetry" class="clay-btn" style="flex: 1; padding: 7px 12px; font-size: 12px;">
-          <i data-lucide="activity" style="width: 14px; height: 14px; color: var(--accent-orange);"></i>
+      <div class="aero-sidebar-footer-actions">
+        <button id="btn-open-telemetry" class="clay-btn" style="flex: 1; padding: 7px 10px; font-size: 12px;" aria-label="Open Cluster HUD" data-tooltip="Cluster HUD">
+          <i data-lucide="activity" style="width: 14px; height: 14px; color: var(--accent-orange);" aria-hidden="true"></i>
           <span>Cluster HUD</span>
         </button>
-        <button id="btn-clear-all" class="clay-btn" style="padding: 7px 12px; font-size: 12px; color: var(--text-dim);" title="Clear all local conversations">
-          <i data-lucide="trash-2" style="width: 14px; height: 14px;"></i>
+        <button id="btn-open-app-settings" class="clay-btn" style="padding: 7px 9px; font-size: 12px;" aria-label="Application Settings" data-tooltip="Settings">
+          <i data-lucide="settings" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+        </button>
+        <button id="btn-open-about" class="clay-btn" style="padding: 7px 9px; font-size: 12px;" aria-label="About AeroMESH" data-tooltip="About & Release Notes">
+          <i data-lucide="info" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+        </button>
+        <button id="btn-clear-all" class="clay-btn" style="padding: 7px 9px; font-size: 12px; color: var(--text-dim);" aria-label="Clear all local conversations" data-tooltip="Clear all local conversations">
+          <i data-lucide="trash-2" style="width: 14px; height: 14px;" aria-hidden="true"></i>
         </button>
       </div>
     </div>
@@ -205,42 +215,69 @@
        ==================================================================== -->
   <main id="main-stage">
 
-    <!-- Top Navigation Bar -->
-    <header class="top-nav">
-      <div class="top-left-group">
-        <button id="sidebar-toggle-btn" class="toggle-sidebar-btn" title="Toggle Sidebar">
-          <i data-lucide="panel-left"></i>
+    <!-- Top Navigation Bar (Unified Header Template) -->
+    <header class="top-nav aero-ws-header" id="chat-workspace-header">
+      <div class="top-left-group aero-ws-head-left">
+        <button id="sidebar-toggle-btn" class="toggle-sidebar-btn" aria-label="Toggle sidebar" data-tooltip="Toggle sidebar">
+          <i data-lucide="panel-left" aria-hidden="true"></i>
         </button>
 
-        <div class="model-selector-container">
-          <div class="model-selector-pill" id="model-selector-btn">
-            <i data-lucide="cpu" style="width: 15px; height: 15px; color: var(--accent-orange);"></i>
-            <span id="active-model-name">Loading Model...</span>
-            <i data-lucide="chevron-down" style="width: 13px; height: 13px; color: var(--text-dim);"></i>
+        <div class="aero-ws-title-row">
+          <h2 class="mh-title" style="font-size: 16px; margin: 0;">Chat</h2>
+          <div class="cluster-pill-badge" id="live-cluster-badge" data-tooltip="Checking cluster status">
+            <span class="status-dot" id="top-status-dot" hidden aria-hidden="true"></span>
+            <span id="chat-status-badge" class="aero-badge is-offline" data-status="offline">
+              <i data-lucide="wifi-off" class="aero-badge-icon" aria-hidden="true"></i>
+              <span class="aero-badge-label">Offline</span>
+            </span>
+            <span id="top-status-text" class="aero-badge-detail toolbar-secondary">Connecting...</span>
           </div>
+        </div>
+
+        <div class="model-selector-container">
+          <button type="button" class="model-selector-pill" id="model-selector-btn" aria-haspopup="listbox" aria-expanded="false" data-tooltip="Switch active model">
+            <i data-lucide="cpu" style="width: 15px; height: 15px; color: var(--accent-orange);" aria-hidden="true"></i>
+            <span id="active-model-name">Loading Model...</span>
+            <i data-lucide="chevron-down" style="width: 13px; height: 13px; color: var(--text-dim);" aria-hidden="true"></i>
+          </button>
           <div class="model-dropdown-menu" id="model-dropdown-menu"></div>
         </div>
       </div>
 
-      <div class="top-right-group">
-        <div class="cluster-pill-badge" id="live-cluster-badge">
-          <span class="status-dot" id="top-status-dot"></span>
-          <span id="top-status-text">Connecting...</span>
+      <div class="top-right-group aero-ws-actions">
+        <button id="btn-chat-new-primary" class="aero-ws-primary-btn" type="button" data-tooltip="Start a new chat (Ctrl+N)">
+          <i data-lucide="plus" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+          <span>New Chat</span>
+        </button>
+
+        <div class="aero-menu-anchor">
+          <button id="chat-more-btn" class="aero-overflow-trigger" type="button" aria-label="More chat actions" data-tooltip="More chat actions">
+            <i data-lucide="more-horizontal" style="width: 16px; height: 16px;" aria-hidden="true"></i>
+          </button>
+          <div id="chat-more-menu" class="aero-overflow-menu" hidden>
+            <button id="btn-export-chat" class="aero-menu-item" role="menuitem" type="button">
+              <i data-lucide="download" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Export conversation</span>
+            </button>
+            <button id="btn-chat-clear-current" class="aero-menu-item" role="menuitem" type="button">
+              <i data-lucide="eraser" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Clear chat</span>
+            </button>
+            <button id="btn-open-settings" class="aero-menu-item" role="menuitem" type="button">
+              <i data-lucide="sliders-horizontal" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Model parameters &amp; prompt</span>
+            </button>
+            <button id="btn-reset-session" class="aero-menu-item" role="menuitem" type="button">
+              <i data-lucide="sparkles" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Flush KV cache</span>
+            </button>
+            <div class="aero-menu-divider" role="separator"></div>
+            <button id="btn-chat-open-app-settings" class="aero-menu-item" role="menuitem" type="button">
+              <i data-lucide="settings" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Application Settings…</span>
+            </button>
+          </div>
         </div>
-
-        <button id="btn-open-settings" class="clay-btn" style="padding: 5px 12px; font-size: 12px;" title="Inference settings, context length, GPU offload layers & system prompt">
-          <i data-lucide="sliders-horizontal" style="width: 13px; height: 13px; color: var(--Colors-KMBlue);"></i>
-          <span>Inference</span>
-        </button>
-
-        <button id="btn-reset-session" class="clay-btn" style="padding: 5px 12px; font-size: 12px;" title="Flush KV cache for clean multi-turn session">
-          <i data-lucide="sparkles" style="width: 13px; height: 13px; color: var(--accent-orange);"></i>
-          <span>Sync KV</span>
-        </button>
-
-        <button id="btn-export-chat" class="clay-btn" style="padding: 5px 10px; font-size: 12px;" title="Export chat history as Markdown">
-          <i data-lucide="download" style="width: 13px; height: 13px;"></i>
-        </button>
       </div>
     </header>
 
@@ -347,8 +384,8 @@
               </div>
             </div>
 
-            <button id="send-btn" class="send-btn-clay" title="Send Prompt (Enter)">
-              <i data-lucide="arrow-up" style="width: 18px; height: 18px; stroke-width: 2.5;"></i>
+            <button id="send-btn" class="send-btn-clay" title="Send Prompt (Enter)" aria-label="Send prompt" data-tooltip="Send Prompt (Enter)">
+              <i data-lucide="arrow-up" style="width: 18px; height: 18px; stroke-width: 2.5;" aria-hidden="true"></i>
             </button>
           </div>
         </div>
@@ -373,26 +410,59 @@
     <section id="models-hub-view" class="models-hub-view" aria-label="Model Hub" style="display: none;">
       <div class="mh-container">
 
-        <div class="mh-header">
-          <div class="mh-header-text">
-            <h1 class="mh-title">Model Hub</h1>
-            <div class="mh-subtitle" id="mh-storage-summary">
-              Scanning local model folders…
+        <div class="mh-header aero-ws-header">
+          <div class="mh-header-text aero-ws-head-left">
+            <button class="toggle-sidebar-btn aero-mobile-menu-btn" type="button" aria-label="Open navigation sidebar" data-tooltip="Open sidebar">
+              <i data-lucide="panel-left" aria-hidden="true"></i>
+            </button>
+            <div class="aero-ws-title-block">
+              <div class="aero-ws-title-row">
+                <h1 class="mh-title">Model Hub</h1>
+                <span id="mh-status-badge" class="aero-badge is-loading" data-status="loading">
+                  <i data-lucide="loader-2" class="aero-badge-icon" aria-hidden="true"></i>
+                  <span class="aero-badge-label">Loading</span>
+                </span>
+              </div>
+              <div class="mh-subtitle" id="mh-storage-summary">
+                Scanning local model folders…
+              </div>
             </div>
           </div>
 
-          <div class="mh-header-actions">
-            <div class="mh-subtabs" role="tablist" aria-label="Model Hub Sections">
-              <button id="mh-tab-discover" class="mh-subtab active" role="tab" aria-selected="true" type="button">
-                Discover &amp; Install
+          <div class="mh-header-actions aero-ws-actions">
+            <button id="mh-primary-add-btn" class="aero-ws-primary-btn" type="button" data-tooltip="Link a model folder or add local GGUF models">
+              <i data-lucide="folder-plus" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Scan / Add Models</span>
+            </button>
+            <div class="aero-menu-anchor">
+              <button id="mh-more-btn" class="aero-overflow-trigger" type="button" aria-label="More Model Hub actions" data-tooltip="More Model Hub actions">
+                <i data-lucide="more-horizontal" style="width: 16px; height: 16px;" aria-hidden="true"></i>
               </button>
-              <button id="mh-tab-local" class="mh-subtab" role="tab" aria-selected="false" type="button">
-                Local Library &amp; Paths <span id="mh-installed-count" class="mh-count-text"></span>
-              </button>
+              <div id="mh-more-menu" class="aero-overflow-menu" hidden>
+                <button id="mh-menu-link-folder" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="folder-open" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Link model folder</span>
+                </button>
+                <button id="mh-refresh-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="refresh-cw" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Refresh registry</span>
+                </button>
+                <button id="mh-clean-cache-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="trash-2" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Clean finished transfer log</span>
+                </button>
+              </div>
             </div>
-            <button id="mh-refresh-btn" class="clay-btn mh-icon-btn" type="button" title="Refresh local models and downloads">
-              <i data-lucide="refresh-cw" style="width: 14px; height: 14px;"></i>
-              <span>Refresh</span>
+          </div>
+        </div>
+
+        <div class="aero-toolbar-row">
+          <div class="mh-subtabs" role="tablist" aria-label="Model Hub Sections">
+            <button id="mh-tab-discover" class="mh-subtab active" role="tab" aria-selected="true" type="button">
+              Discover &amp; Install
+            </button>
+            <button id="mh-tab-local" class="mh-subtab" role="tab" aria-selected="false" type="button">
+              Local Library &amp; Paths <span id="mh-installed-count" class="mh-count-text"></span>
             </button>
           </div>
         </div>
@@ -473,8 +543,8 @@
                 autocomplete="off"
               >
               <button id="mh-hf-search-btn" class="mh-btn-primary" type="button">Search Hub</button>
-              <button id="mh-hf-token-toggle" class="clay-btn mh-btn-ghost" type="button" title="Optional Hugging Face token for gated repositories">
-                <i data-lucide="key-round" style="width: 14px; height: 14px;"></i>
+              <button id="mh-hf-token-toggle" class="clay-btn mh-btn-ghost" type="button" aria-label="Toggle Hugging Face access token field" data-tooltip="Optional Hugging Face token for gated repositories">
+                <i data-lucide="key-round" style="width: 14px; height: 14px;" aria-hidden="true"></i>
                 <span>Token</span>
               </button>
             </div>
@@ -563,13 +633,33 @@
 
           <!-- Installed Models List -->
           <div class="mh-section">
-            <div class="mh-section-head">
+            <div class="mh-section-head aero-toolbar-row">
               <div>
                 <h2 class="mh-section-title">Installed Models</h2>
-                <p class="mh-section-desc">Discovered across your managed AeroMESH folder and linked custom directories.</p>
+                <p class="mh-section-desc">Discovered across your managed AeroMESH folder and linked custom directories. Click any row for specs &amp; layer details.</p>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <input id="mh-local-filter-input" class="mh-input aero-filter-input" type="search" placeholder="Filter local models or quant…" aria-label="Filter installed models" autocomplete="off">
               </div>
             </div>
-            <div id="mh-installed-list" class="mh-installed-list"></div>
+            <div id="mh-installed-list" class="mh-installed-list">
+              <div id="mh-installed-table-wrap" class="aero-table-wrap" hidden>
+                <table id="mh-installed-table" class="aero-table" aria-label="Installed local models">
+                  <thead>
+                    <tr>
+                      <th scope="col" class="aero-col-name" data-sort="name" data-sort-default="asc"><button type="button" class="aero-sort-btn">Name <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th scope="col" class="aero-col-quant" data-sort="quant" data-sort-default="asc"><button type="button" class="aero-sort-btn">Quant / Arch <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th scope="col" class="aero-col-size aero-num" data-sort="size" data-sort-default="desc"><button type="button" class="aero-sort-btn">File Size <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th scope="col" class="aero-col-vram aero-num" data-sort="vram" data-sort-default="desc"><button type="button" class="aero-sort-btn">VRAM Fit <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th scope="col" class="aero-col-status" data-sort="status" data-sort-default="asc"><button type="button" class="aero-sort-btn">Status <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th scope="col" class="aero-col-actions">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="mh-installed-tbody"></tbody>
+                </table>
+              </div>
+              <div id="mh-installed-empty"></div>
+            </div>
           </div>
 
           <!-- Configured Model Folders -->
@@ -594,27 +684,58 @@
       <div class="mh-container">
 
         <!-- Header + Key Fingerprint -->
-        <div class="mh-header">
-          <div class="mh-header-text">
-            <h1 class="mh-title">Cluster Pairing &amp; Secret Sync</h1>
-            <div class="mh-subtitle cp-subtitle">
-              <span>Cluster Key:</span>
-              <code id="cp-key-fingerprint" class="cp-key-code">Checking...</code>
-              <span class="mh-dot">&middot;</span>
-              <span id="cp-local-ips">Loading local endpoints...</span>
-              <span class="mh-dot">&middot;</span>
-              <code id="cp-transport-badge" class="cp-key-code">v2</code>
+        <div class="mh-header aero-ws-header">
+          <div class="mh-header-text aero-ws-head-left">
+            <button class="toggle-sidebar-btn aero-mobile-menu-btn" type="button" aria-label="Open navigation sidebar" data-tooltip="Open sidebar">
+              <i data-lucide="panel-left" aria-hidden="true"></i>
+            </button>
+            <div class="aero-ws-title-block">
+              <div class="aero-ws-title-row">
+                <h1 class="mh-title">Cluster</h1>
+                <span id="cp-status-badge" class="aero-badge is-loading" data-status="loading">
+                  <i data-lucide="loader-2" class="aero-badge-icon" aria-hidden="true"></i>
+                  <span class="aero-badge-label">Loading</span>
+                </span>
+              </div>
+              <div class="mh-subtitle cp-subtitle">
+                <span>Cluster Key:</span>
+                <code id="cp-key-fingerprint" class="cp-key-code">Checking...</code>
+                <span class="mh-dot">&middot;</span>
+                <span id="cp-local-ips">Loading local endpoints...</span>
+                <span class="mh-dot toolbar-secondary">&middot;</span>
+                <code id="cp-transport-badge" class="cp-key-code toolbar-secondary">v2</code>
+              </div>
             </div>
           </div>
-          <div class="mh-header-actions">
-            <button id="cp-rotate-btn" class="mh-btn mh-btn-danger-ghost" type="button" title="Generate a brand-new 256-bit cluster secret and invalidate old pairings">
-              <i data-lucide="key-round" style="width: 14px; height: 14px;"></i>
-              <span>Rotate Cluster Key</span>
+          <div class="mh-header-actions aero-ws-actions">
+            <button id="cp-primary-pair-btn" class="aero-ws-primary-btn" type="button" data-tooltip="Start pairing or jump to worker join">
+              <i data-lucide="link-2" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Pair Worker</span>
             </button>
-            <button id="cp-refresh-btn" class="mh-btn mh-btn-ghost" type="button" title="Refresh pairing status and peers">
-              <i data-lucide="refresh-cw" style="width: 14px; height: 14px;"></i>
-              <span>Refresh</span>
-            </button>
+            <div class="aero-menu-anchor">
+              <button id="cp-more-btn" class="aero-overflow-trigger" type="button" aria-label="More Cluster actions" data-tooltip="More Cluster actions">
+                <i data-lucide="more-horizontal" style="width: 16px; height: 16px;" aria-hidden="true"></i>
+              </button>
+              <div id="cp-more-menu" class="aero-overflow-menu" hidden>
+                <button id="cp-refresh-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="refresh-cw" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Refresh topology</span>
+                </button>
+                <button id="cp-health-menu-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="shield-check" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Run health check</span>
+                </button>
+                <button id="cp-copy-join-cmd-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="terminal" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Copy join command</span>
+                </button>
+                <div class="aero-menu-divider" role="separator"></div>
+                <button id="cp-rotate-btn" class="aero-menu-item is-danger" role="menuitem" type="button">
+                  <i data-lucide="key-round" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Rotate Cluster Key</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -751,13 +872,32 @@
 
         <!-- Paired Cluster Nodes List -->
         <div class="mh-section">
-          <div class="mh-section-head">
+          <div class="mh-section-head aero-toolbar-row">
             <div>
               <h2 class="mh-section-title">Paired Cluster Nodes (<span id="cp-peers-count">0</span>)</h2>
-              <p class="mh-section-desc">Saved peers that share your cluster key, along with live sync status and disk space.</p>
+              <p class="mh-section-desc">Saved peers sharing your cluster key, live latency, VRAM usage, and layer assignment. Click any worker row to inspect.</p>
+            </div>
+            <div>
+              <input id="cp-peers-filter-input" class="mh-input aero-filter-input" type="search" placeholder="Filter workers or GPU…" aria-label="Filter paired workers" autocomplete="off">
             </div>
           </div>
-          <div id="cp-peers-list" class="mh-installed-list"></div>
+          <div id="cp-peers-list" class="mh-installed-list">
+            <div id="cp-peers-table-wrap" class="aero-table-wrap" hidden>
+              <table id="cp-peers-table" class="aero-table" aria-label="Paired cluster workers">
+                <thead>
+                  <tr>
+                    <th scope="col" class="aero-col-name" data-sort="name" data-sort-default="asc"><button type="button" class="aero-sort-btn">Worker <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    <th scope="col" class="aero-col-status" data-sort="status" data-sort-default="asc"><button type="button" class="aero-sort-btn">Status <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    <th scope="col" class="aero-col-vram aero-num" data-sort="vram" data-sort-default="desc"><button type="button" class="aero-sort-btn">VRAM <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    <th scope="col" class="aero-col-latency aero-num" data-sort="latency" data-sort-default="asc"><button type="button" class="aero-sort-btn">Latency <span class="aero-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    <th scope="col" class="aero-col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="cp-peers-tbody"></tbody>
+              </table>
+            </div>
+            <div id="cp-peers-empty"></div>
+          </div>
         </div>
 
         <!-- Active Peer-to-Peer Model Sync Transfers -->
@@ -798,23 +938,54 @@
     <section id="dev-api-view" class="models-hub-view" style="display: none;" aria-label="OpenAI-Compatible Local API Server">
       <div class="mh-container">
 
-        <div class="mh-header">
-          <div class="mh-header-text">
-            <h1 class="mh-title">OpenAI-Compatible Local API Server</h1>
-            <div class="mh-subtitle dev-subtitle-row">
-              <span id="dev-status-dot" class="dev-status-dot"></span>
-              <span id="dev-status-summary">Checking local OpenAI endpoint…</span>
+        <div class="mh-header aero-ws-header">
+          <div class="mh-header-text aero-ws-head-left">
+            <button class="toggle-sidebar-btn aero-mobile-menu-btn" type="button" aria-label="Open navigation sidebar" data-tooltip="Open sidebar">
+              <i data-lucide="panel-left" aria-hidden="true"></i>
+            </button>
+            <div class="aero-ws-title-block">
+              <div class="aero-ws-title-row">
+                <h1 class="mh-title">API</h1>
+                <span id="dev-status-badge" class="aero-badge is-offline" data-status="offline">
+                  <i data-lucide="wifi-off" class="aero-badge-icon" aria-hidden="true"></i>
+                  <span class="aero-badge-label">Offline</span>
+                </span>
+              </div>
+              <div class="mh-subtitle dev-subtitle-row">
+                <span id="dev-status-dot" class="dev-status-dot" hidden aria-hidden="true"></span>
+                <span id="dev-status-summary">Checking local OpenAI endpoint…</span>
+              </div>
             </div>
           </div>
-          <div class="mh-header-actions">
-            <button id="dev-test-endpoint-btn" class="mh-btn mh-btn-primary" type="button">
-              <i data-lucide="activity" style="width: 14px; height: 14px;"></i>
-              <span>Test Endpoint</span>
+          <div class="mh-header-actions aero-ws-actions">
+            <button id="dev-primary-server-btn" class="aero-ws-primary-btn" type="button" data-tooltip="Copy live /v1 base endpoint URL">
+              <i data-lucide="copy" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+              <span>Copy Endpoint</span>
             </button>
-            <button id="dev-refresh-btn" class="mh-btn mh-btn-ghost" type="button" title="Refresh server configuration">
-              <i data-lucide="refresh-cw" style="width: 14px; height: 14px;"></i>
-              <span>Refresh</span>
-            </button>
+            <div class="aero-menu-anchor">
+              <button id="dev-more-btn" class="aero-overflow-trigger" type="button" aria-label="More API actions" data-tooltip="More API actions">
+                <i data-lucide="more-horizontal" style="width: 16px; height: 16px;" aria-hidden="true"></i>
+              </button>
+              <div id="dev-more-menu" class="aero-overflow-menu" hidden>
+                <button id="dev-menu-copy-curl" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="terminal" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Copy cURL example</span>
+                </button>
+                <button id="dev-test-endpoint-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="activity" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Test / View OpenAI endpoints</span>
+                </button>
+                <button id="dev-refresh-btn" class="aero-menu-item" role="menuitem" type="button">
+                  <i data-lucide="refresh-cw" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Refresh configuration</span>
+                </button>
+                <div class="aero-menu-divider" role="separator"></div>
+                <button id="dev-menu-rotate-key" class="aero-menu-item is-danger" role="menuitem" type="button">
+                  <i data-lucide="key-round" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+                  <span>Reset API key</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1002,6 +1173,27 @@
 
   </main>
 
+  <!-- ====================================================================
+       SHARED DETAILS DRAWER (Model & Worker Inspection)
+       ==================================================================== -->
+  <aside id="aero-details-drawer" class="aero-details-drawer" role="dialog" aria-label="Inspector Details Drawer" aria-hidden="true">
+    <div class="aero-drawer-head">
+      <div class="aero-drawer-head-meta">
+        <div class="aero-ws-title-row">
+          <h2 id="aero-drawer-title" class="aero-drawer-title">Details</h2>
+          <div id="aero-drawer-badge"></div>
+        </div>
+        <div id="aero-drawer-subtitle" class="aero-drawer-subtitle"></div>
+      </div>
+      <button id="aero-drawer-close" class="modal-close-btn" type="button" aria-label="Close details drawer" data-tooltip="Close drawer (Esc)">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div id="aero-drawer-body" class="aero-drawer-body"></div>
+    <div id="aero-drawer-footer" class="aero-drawer-footer" hidden></div>
+  </aside>
+  <div id="aero-details-backdrop" class="aero-details-backdrop" aria-hidden="true"></div>
+
 </div>
 
 <!-- ====================================================================
@@ -1017,8 +1209,8 @@
       </div>
       <div class="inf-drawer-subtitle" id="inf-chat-scope-label">Saved per chat &middot; Reusable presets</div>
     </div>
-    <button id="inf-drawer-close" class="modal-close-btn" type="button" title="Close drawer (Esc)">
-      <i data-lucide="x"></i>
+    <button id="inf-drawer-close" class="modal-close-btn" type="button" aria-label="Close inference drawer" title="Close drawer (Esc)" data-tooltip="Close drawer (Esc)">
+      <i data-lucide="x" aria-hidden="true"></i>
     </button>
   </div>
 
@@ -1164,8 +1356,8 @@
         <img src="/static/img/aeromesh_emblem.png" alt="AeroMESH Logo" style="width: 22px; height: 22px; object-fit: contain;">
         <span>AeroMesh Cluster Topology</span>
       </div>
-      <button class="modal-close-btn" id="modal-close-btn">
-        <i data-lucide="x"></i>
+      <button class="modal-close-btn" id="modal-close-btn" aria-label="Close cluster topology modal" data-tooltip="Close modal (Esc)">
+        <i data-lucide="x" aria-hidden="true"></i>
       </button>
     </div>
 
@@ -1191,12 +1383,213 @@
   </div>
 </div>
 
+<!-- ====================================================================
+     GROUPED APPLICATION SETTINGS MODAL (General, Inference, Network, Storage)
+     ==================================================================== -->
+<div id="aero-settings-modal" class="aero-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="aero-settings-title" hidden>
+  <div class="aero-modal-card">
+    <div class="aero-modal-head">
+      <h2 id="aero-settings-title" class="aero-modal-title">
+        <i data-lucide="settings" style="width: 18px; height: 18px; color: var(--accent);" aria-hidden="true"></i>
+        <span>AeroMESH Settings</span>
+      </h2>
+      <button id="aero-settings-close" class="modal-close-btn" type="button" aria-label="Close settings" data-tooltip="Close settings (Esc)">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+
+    <div class="aero-settings-tabs" role="tablist" aria-label="Settings Categories">
+      <button type="button" class="aero-settings-tab active" role="tab" aria-selected="true" data-settings-tab="general">General</button>
+      <button type="button" class="aero-settings-tab" role="tab" aria-selected="false" data-settings-tab="inference">Inference</button>
+      <button type="button" class="aero-settings-tab" role="tab" aria-selected="false" data-settings-tab="network">Network</button>
+      <button type="button" class="aero-settings-tab" role="tab" aria-selected="false" data-settings-tab="storage">Storage</button>
+    </div>
+
+    <form id="aero-settings-form" class="aero-settings-body" novalidate>
+      <!-- 1. General -->
+      <section class="aero-settings-pane" data-settings-pane="general">
+        <div class="aero-settings-grid">
+          <div class="aero-field">
+            <label for="set-theme">Appearance Theme</label>
+            <select id="set-theme" class="aero-input">
+              <option value="liquid_glass">Liquid Glass (Kimi Dark)</option>
+              <option value="claymorphic">Claymorphic (Warm Graphite)</option>
+            </select>
+            <div class="aero-field-hint">Applies immediately across all workspaces.</div>
+            <div class="field-error" id="err-set-theme"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-startup-view">Default Workspace on Launch</label>
+            <select id="set-startup-view" class="aero-input">
+              <option value="chat">Chat Studio</option>
+              <option value="models">Model Hub</option>
+              <option value="cluster">Cluster</option>
+              <option value="api">API Server</option>
+            </select>
+            <div class="aero-field-hint">Controls which view opens after node startup.</div>
+            <div class="field-error" id="err-set-startup-view"></div>
+          </div>
+          <div class="aero-field is-full">
+            <label class="mh-checkbox-label">
+              <input id="set-show-launcher" type="checkbox" checked>
+              <span>Show Node Control Center modal automatically when coordinator is idle</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Inference -->
+      <section class="aero-settings-pane" data-settings-pane="inference" hidden>
+        <div class="aero-settings-grid">
+          <div class="aero-field">
+            <label for="set-n-ctx">Default Context Window (n_ctx)</label>
+            <input id="set-n-ctx" class="aero-input" type="number" min="512" max="131072" step="256" value="4096" aria-describedby="err-set-n-ctx">
+            <div class="aero-field-hint">512 to 131,072 tokens. Restart required to reallocate KV cache.</div>
+            <div class="field-error" id="err-set-n-ctx"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-ngl">GPU Offload Layers (-ngl)</label>
+            <input id="set-ngl" class="aero-input" type="number" min="-1" max="999" step="1" value="-1" aria-describedby="err-set-ngl">
+            <div class="aero-field-hint">Use -1 for full GPU offload, 0 for CPU-only.</div>
+            <div class="field-error" id="err-set-ngl"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-temperature">Default Sampling Temperature</label>
+            <input id="set-temperature" class="aero-input" type="number" min="0" max="2" step="0.05" value="0.70" aria-describedby="err-set-temperature">
+            <div class="aero-field-hint">Range 0.00 – 2.00 for new chat sessions.</div>
+            <div class="field-error" id="err-set-temperature"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-vram-budget">VRAM Safety Reserve (MB)</label>
+            <input id="set-vram-budget" class="aero-input" type="number" min="128" max="65536" step="128" value="512" aria-describedby="err-set-vram-budget">
+            <div class="aero-field-hint">Headroom preserved per GPU before layer spill.</div>
+            <div class="field-error" id="err-set-vram-budget"></div>
+          </div>
+          <div class="aero-field is-full">
+            <label class="mh-checkbox-label">
+              <input id="set-dit-enabled" type="checkbox">
+              <span>Enable 4-Step DiT Image Diffusion runtime when safetensors model is available</span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Network -->
+      <section class="aero-settings-pane" data-settings-pane="network" hidden>
+        <div class="aero-settings-grid">
+          <div class="aero-field">
+            <label for="set-api-bind">API Server Bind Mode</label>
+            <select id="set-api-bind" class="aero-input" aria-describedby="err-set-api-bind">
+              <option value="127.0.0.1">Localhost only (127.0.0.1)</option>
+              <option value="0.0.0.0">LAN &amp; Tailscale (0.0.0.0 + Bearer Auth)</option>
+            </select>
+            <div class="aero-field-hint">Requires coordinator restart to rebind socket.</div>
+            <div class="field-error" id="err-set-api-bind"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-api-port">Coordinator API Port</label>
+            <input id="set-api-port" class="aero-input" type="number" min="1" max="65535" step="1" value="8080" aria-describedby="err-set-api-port">
+            <div class="aero-field-hint">TCP port (1 – 65535). Default: 8080.</div>
+            <div class="field-error" id="err-set-api-port"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-worker-port">Worker gRPC / Wire Port</label>
+            <input id="set-worker-port" class="aero-input" type="number" min="1" max="65535" step="1" value="50052" aria-describedby="err-set-worker-port">
+            <div class="aero-field-hint">TCP port (1 – 65535). Default: 50052.</div>
+            <div class="field-error" id="err-set-worker-port"></div>
+          </div>
+          <div class="aero-field">
+            <label for="set-sync-timeout">Peer Sync Timeout (sec)</label>
+            <input id="set-sync-timeout" class="aero-input" type="number" min="2" max="120" step="1" value="10" aria-describedby="err-set-sync-timeout">
+            <div class="aero-field-hint">Handshake &amp; health check timeout (2 – 120s).</div>
+            <div class="field-error" id="err-set-sync-timeout"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Storage -->
+      <section class="aero-settings-pane" data-settings-pane="storage" hidden>
+        <div class="aero-settings-grid">
+          <div class="aero-field is-full">
+            <label for="set-models-dir">Primary Model Download &amp; Cache Folder</label>
+            <input id="set-models-dir" class="aero-input" type="text" placeholder="models/" aria-describedby="err-set-models-dir">
+            <div class="aero-field-hint">Directory used for downloaded GGUF files and model slices.</div>
+            <div class="field-error" id="err-set-models-dir"></div>
+          </div>
+          <div class="aero-field is-full">
+            <label for="set-link-folder">Link Extra Model Directory (LM Studio / Ollama)</label>
+            <div class="cp-copy-row">
+              <input id="set-link-folder" class="aero-input" type="text" placeholder="Optional path e.g. D:\AI\Models" aria-describedby="err-set-link-folder">
+              <button id="set-add-folder-btn" class="mh-btn mh-btn-ghost" type="button">Link Folder</button>
+            </div>
+            <div class="field-error" id="err-set-link-folder"></div>
+          </div>
+          <div class="aero-field is-full">
+            <label class="mh-label" style="font-size: 12px; color: var(--aero-muted);">Linked Folders Summary</label>
+            <div id="set-linked-folders-preview" class="aero-field-hint">Loading linked directories…</div>
+          </div>
+        </div>
+      </section>
+    </form>
+
+    <div class="aero-save-bar">
+      <div id="aero-settings-status" class="aero-save-status">
+        <span>All changes saved</span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <button id="aero-settings-cancel" class="mh-btn mh-btn-ghost" type="button">Close</button>
+        <button id="aero-settings-save" class="mh-btn mh-btn-primary" type="button" disabled>Save Changes</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================
+     ABOUT & RELEASE NOTES MODAL
+     ==================================================================== -->
+<div id="aero-about-modal" class="aero-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="aero-about-title" hidden>
+  <div class="aero-modal-card">
+    <div class="aero-modal-head">
+      <h2 id="aero-about-title" class="aero-modal-title">
+        <img src="/static/img/aeromesh_emblem.png" alt="" style="width: 22px; height: 22px; object-fit: contain;">
+        <span>About AeroMESH</span>
+      </h2>
+      <button id="aero-about-close" class="modal-close-btn" type="button" aria-label="Close About dialog" data-tooltip="Close (Esc)">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="aero-settings-body">
+      <div class="aero-drawer-section">
+        <div class="aero-drawer-sec-title">Build &amp; Runtime</div>
+        <div id="aero-about-kv" class="aero-kv-list">
+          <span class="aero-kv-key">Status</span><span class="aero-kv-val">Loading build info…</span>
+        </div>
+      </div>
+      <div>
+        <div class="aero-drawer-sec-title" style="margin-bottom: 8px;">Recent Release Notes</div>
+        <div id="aero-about-notes" class="aero-release-notes markdown-body chat-prose">Loading release notes…</div>
+      </div>
+    </div>
+    <div class="aero-save-bar">
+      <span class="aero-field-hint">Diagnostics omit API keys, cluster secrets, and usernames.</span>
+      <div style="display: flex; align-items: center; gap: 8px;">
+        <button id="aero-copy-build-btn" class="mh-btn mh-btn-primary" type="button">
+          <i data-lucide="copy" style="width: 14px; height: 14px;" aria-hidden="true"></i>
+          <span>Copy build info</span>
+        </button>
+        <button id="aero-about-done" class="mh-btn mh-btn-ghost" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Application Scripts -->
+<script src="/static/js/ui_primitives.js?v=2"></script>
 <script src="/static/js/liquid_mesh.js"></script>
-<script src="/static/js/app.js?v=kimi13"></script>
-<script src="/static/js/model_hub.js?v=kimi10"></script>
-<script src="/static/js/cluster_pair.js?v=kimi10"></script>
-<script src="/static/js/dev_server.js?v=kimi10"></script>
+<script src="/static/js/app.js?v=kimi15"></script>
+<script src="/static/js/model_hub.js?v=kimi12"></script>
+<script src="/static/js/cluster_pair.js?v=kimi11"></script>
+<script src="/static/js/dev_server.js?v=kimi11"></script>
 
 </body>
 </html>

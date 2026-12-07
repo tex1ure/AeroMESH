@@ -40,8 +40,14 @@
   function cacheDom() {
     dom.navApi = document.getElementById('nav-tab-api');
     dom.view = document.getElementById('dev-api-view');
+    dom.statusBadge = document.getElementById('dev-status-badge');
     dom.statusDot = document.getElementById('dev-status-dot');
     dom.statusSummary = document.getElementById('dev-status-summary');
+    dom.primaryServerBtn = document.getElementById('dev-primary-server-btn');
+    dom.moreBtn = document.getElementById('dev-more-btn');
+    dom.moreMenu = document.getElementById('dev-more-menu');
+    dom.menuCopyCurl = document.getElementById('dev-menu-copy-curl');
+    dom.menuRotateKey = document.getElementById('dev-menu-rotate-key');
     dom.testEndpointBtn = document.getElementById('dev-test-endpoint-btn');
     dom.refreshBtn = document.getElementById('dev-refresh-btn');
     dom.feedback = document.getElementById('dev-feedback');
@@ -147,6 +153,14 @@
     if (dom.statusDot) {
       dom.statusDot.classList.toggle('is-online', online);
       dom.statusDot.classList.toggle('is-offline', !online);
+    }
+    if (window.AeroUI && dom.statusBadge) {
+      const apiRawState = cfg.coordinator_online ? 'ready' : (cfg.node_running ? 'loading' : 'offline');
+      window.AeroUI.patchStatusBadge(dom.statusBadge, apiRawState, {
+        tooltip: cfg.coordinator_online
+          ? 'OpenAI API Server Ready'
+          : (cfg.node_running ? `Node ${cfg.node_role} starting` : 'Server offline — start Coordinator or Local Mesh'),
+      });
     }
     if (dom.statusSummary) {
       const stateText = cfg.coordinator_online
@@ -483,6 +497,28 @@
 
     if (dom.refreshBtn) {
       dom.refreshBtn.addEventListener('click', () => refreshDevServerPanel());
+    }
+
+    if (window.AeroUI && dom.moreBtn && dom.moreMenu) {
+      window.AeroUI.initActionMenu(dom.moreBtn, dom.moreMenu);
+    }
+    if (dom.primaryServerBtn) {
+      dom.primaryServerBtn.addEventListener('click', () => {
+        const url = (state.config && (state.config.active_endpoint_url || state.config.base_url))
+          || (dom.baseUrlInput && dom.baseUrlInput.value)
+          || 'http://127.0.0.1:8080/v1';
+        copyText(url, dom.primaryServerBtn, 'Copied URL!');
+      });
+    }
+    if (dom.menuCopyCurl) {
+      dom.menuCopyCurl.addEventListener('click', () => {
+        const curlCode = (state.config && state.config.snippets && state.config.snippets.curl) || '';
+        copyText(curlCode, null, 'Copied');
+        showFeedback('Copied cURL snippet to clipboard.', 'ok');
+      });
+    }
+    if (dom.menuRotateKey) {
+      dom.menuRotateKey.addEventListener('click', () => rotateApiKey());
     }
 
     if (dom.testEndpointBtn) {
