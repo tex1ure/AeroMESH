@@ -1587,7 +1587,7 @@ pub async fn post_pair_join(
     let pin_copy = pin_digits.clone();
     let host_id_copy = host_id.clone();
     let session_id_copy = session_id.clone();
-    let (mut joiner_session, j_start) = match tokio::task::spawn_blocking(move || {
+    let (joiner_session, j_start) = match tokio::task::spawn_blocking(move || {
         let mut js = Spake2JoinerSession::new(my_name_copy, &pin_copy)?;
         let out = js.start(&host_id_copy, &session_id_copy, &pb_bytes)?;
         Ok::<_, anyhow::Error>((js, out))

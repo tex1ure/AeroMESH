@@ -1924,7 +1924,7 @@ impl pairing::ManagedWorkerCoordinator for DesktopWorkerCoordinator {
                         }];
                     }
                     Err(e) => {
-                        let mut rt = self.runtime.lock().unwrap();
+                        let rt = self.runtime.lock().unwrap();
                         push_log(
                             &rt.logs,
                             format!(
