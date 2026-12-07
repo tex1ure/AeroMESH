@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
 
 use aeromesh_core::{
@@ -35,6 +35,14 @@ pub const STOP_TOKENS: &[&str] = &[
 ];
 
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum number of unauthenticated peer connections a worker TCP listener
+/// services at once. Additional connections are dropped before a task is spawned.
+const MAX_PENDING_WORKER_HANDSHAKES: usize = 16;
+
+/// One deadline for both inbound authentication phases: the AMSH handshake and
+/// verification of the encrypted hop request.
+const WORKER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
 // Worker Service (Zero-Weight Pipeline Stage 2 Compute Engine)
@@ -166,6 +174,46 @@ fn resolve_runtime_ngl() -> i32 {
         Some(v) if v < 0 => 999,
         Some(v) => v.clamp(0, 999),
         None => 999,
+    }
+}
+
+/// An accepted socket that holds one pre-authentication admission slot.
+///
+/// The permit is released when this value is dropped, so every rejection,
+/// timeout, disconnect, and task cancellation returns the slot by ownership.
+struct PendingWorkerConnection {
+    socket: TcpStream,
+    peer_addr: SocketAddr,
+    permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+}
+
+impl PendingWorkerConnection {
+    /// Attempts to reserve an admission slot without waiting.
+    ///
+    /// Returns `None` when the listener is already servicing the maximum number
+    /// of pending handshakes; the caller drops the socket and keeps accepting.
+    fn try_admit(
+        socket: TcpStream,
+        peer_addr: SocketAddr,
+        semaphore: &Arc<Semaphore>,
+        timeout: Duration,
+    ) -> Option<Self> {
+        let permit = semaphore.clone().try_acquire_owned().ok()?;
+        Some(Self {
+            socket,
+            peer_addr,
+            permit,
+            deadline: tokio::time::Instant::now() + timeout,
+        })
+    }
+
+    fn socket(&self) -> &TcpStream {
+        &self.socket
+    }
+
+    fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
     }
 }
 
@@ -369,17 +417,32 @@ impl PipelineWorkerService {
             }
         }
 
+        let pending_admission = Arc::new(Semaphore::new(MAX_PENDING_WORKER_HANDSHAKES));
+
         loop {
             let (socket, peer_addr) = listener.accept().await?;
-            aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(&socket);
+            let Some(pending) = PendingWorkerConnection::try_admit(
+                socket,
+                peer_addr,
+                &pending_admission,
+                WORKER_HANDSHAKE_TIMEOUT,
+            ) else {
+                warn!(
+                    peer = %peer_addr,
+                    limit = MAX_PENDING_WORKER_HANDSHAKES,
+                    "🚨 Rejected pipeline peer: pending handshake admission limit reached"
+                );
+                continue;
+            };
+
+            aeromesh_core::TcpPipelineTransport::configure_low_latency_stream(pending.socket());
             let instance_clone = self.instance.clone();
             let slice_clone = self.slice_config.clone();
             let key_state_clone = self.key_state.clone();
 
             tokio::spawn(async move {
                 if let Err(e) = handle_coordinator_connection(
-                    socket,
-                    peer_addr,
+                    pending,
                     instance_clone,
                     slice_clone,
                     key_state_clone,
@@ -492,9 +555,7 @@ async fn recv_verified_hop_request(
     key_state: &ClusterKeyState,
     expected_local_peer_id: &str,
 ) -> Result<(HandshakeRequest, HopAuthContext, String)> {
-    let req = tokio::time::timeout(SOCKET_TIMEOUT, channel.read_handshake_request())
-        .await
-        .map_err(|_| anyhow::anyhow!("Handshake request timeout"))??;
+    let req = channel.read_handshake_request().await?;
     ensure!(
         req.hop_protocol_version == HOP_PROTOCOL_VERSION,
         "unsupported_hop_protocol: expected hop_protocol_version {}, got {}",
@@ -610,64 +671,138 @@ async fn connect_authenticated_next_hop(
     Ok((hop_ch, resp))
 }
 
-async fn handle_coordinator_connection(
-    socket: TcpStream,
-    peer_addr: SocketAddr,
-    instance: Arc<Mutex<LlamaPipelineInstance>>,
-    slice_config: LayerSliceConfig,
-    key_state: Arc<ClusterKeyState>,
-) -> Result<()> {
-    // Step 1: Authenticate against live ClusterKeyState (binds session_epoch atomically).
-    let mut channel = match tokio::time::timeout(
-        SOCKET_TIMEOUT,
-        SecureTcpChannel::accept_with_key_state(socket, &key_state),
+/// Material produced by the inbound authentication phase, before any model or
+/// downstream work begins. Holding this value keeps the authenticated channel
+/// and its `SessionLease` alive.
+struct VerifiedWorkerHandshake {
+    channel: SecureTcpChannel,
+    session_lease: SessionLease,
+    epoch_rx: tokio::sync::watch::Receiver<u64>,
+    session_epoch: u64,
+    req: HandshakeRequest,
+    hop_ctx: HopAuthContext,
+    active_secret: String,
+}
+
+/// Runs the inbound authentication phase under the connection's single
+/// admission deadline. The pending slot is released once the peer's hop proof
+/// verifies, and by ownership on every rejection, timeout, or cancellation.
+async fn verify_worker_preauth(
+    pending: PendingWorkerConnection,
+    key_state: &Arc<ClusterKeyState>,
+    local_worker_id: &str,
+) -> Result<VerifiedWorkerHandshake> {
+    let PendingWorkerConnection {
+        socket,
+        peer_addr,
+        permit,
+        deadline,
+    } = pending;
+
+    // Phase 1: AMSH mutual authentication against live ClusterKeyState.
+    let mut channel = match tokio::time::timeout_at(
+        deadline,
+        SecureTcpChannel::accept_with_key_state(socket, key_state),
     )
     .await
     {
         Ok(Ok(ch)) => ch,
-        Ok(Err(e)) => {
-            warn!(peer = %peer_addr, error = %e, "🚨 Rejected pipeline peer during AMSH mutual authentication");
-            return Ok(());
-        }
-        Err(_) => {
-            warn!(peer = %peer_addr, "AMSH mutual authentication timed out");
-            return Ok(());
-        }
+        Ok(Err(e)) => bail!("AMSH mutual authentication failed: {e}"),
+        Err(_) => bail!("AMSH mutual authentication timed out"),
     };
 
     let session_epoch = channel.session_epoch();
     let mut epoch_rx = key_state.subscribe();
     let session_lease: SessionLease = key_state.register_session(session_epoch);
 
+    // Phase 2: verify the encrypted hop request against the same deadline.
+    let hop = tokio::select! {
+        biased;
+        _ = wait_for_epoch_advance(&mut epoch_rx, session_epoch) => {
+            session_lease.mark_revoked();
+            let _ = tokio::time::timeout_at(deadline, channel.shutdown()).await;
+            bail!("Session revoked by cluster key rotation during handshake");
+        }
+        res = tokio::time::timeout_at(
+            deadline,
+            recv_verified_hop_request(&mut channel, key_state, local_worker_id),
+        ) => match res {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(anyhow::anyhow!("Handshake request timeout")),
+        },
+    };
+
+    let (req, hop_ctx, active_secret) = match hop {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(peer = %peer_addr, error = %e, "🚨 Rejected encrypted HandshakeRequest");
+            // Keep the rejection write inside the admission deadline; if it
+            // cannot complete in time the channel is dropped on return.
+            let _ =
+                tokio::time::timeout_at(deadline, reject_and_close(&mut channel, e.to_string()))
+                    .await;
+            return Err(e);
+        }
+    };
+
+    // Hand off only a current epoch and an unexpired admission deadline.
+    ensure!(
+        *epoch_rx.borrow() == session_epoch,
+        "Session revoked by cluster key rotation during handshake"
+    );
+    ensure!(
+        tokio::time::Instant::now() < deadline,
+        "Handshake deadline expired before verification completed"
+    );
+
+    // The peer is authenticated; the permit bounds pending handshakes only.
+    drop(permit);
+
+    Ok(VerifiedWorkerHandshake {
+        channel,
+        session_lease,
+        epoch_rx,
+        session_epoch,
+        req,
+        hop_ctx,
+        active_secret,
+    })
+}
+
+async fn handle_coordinator_connection(
+    pending: PendingWorkerConnection,
+    instance: Arc<Mutex<LlamaPipelineInstance>>,
+    slice_config: LayerSliceConfig,
+    key_state: Arc<ClusterKeyState>,
+) -> Result<()> {
+    let peer_addr = pending.peer_addr();
     let local_worker_id = resolve_local_peer_id("worker");
+
+    // Step 1: Authenticate both inbound phases under one admission deadline.
+    let VerifiedWorkerHandshake {
+        mut channel,
+        session_lease,
+        mut epoch_rx,
+        session_epoch,
+        req,
+        hop_ctx,
+        active_secret,
+    } = match verify_worker_preauth(pending, &key_state, &local_worker_id).await {
+        Ok(verified) => verified,
+        Err(e) => {
+            warn!(peer = %peer_addr, error = %e, "🚨 Rejected pipeline peer during pre-authentication");
+            return Ok(());
+        }
+    };
+
     let mut current_slice = slice_config.clone();
     let mut downstream_channel: Option<AuthenticatedHopChannel> = None;
     let mut downstream_peer_str = String::new();
-    let mut current_stage_index: u8 = 1;
-    let mut current_total_stages: u8 = 2;
+    let current_stage_index: u8 = req.stage_index;
+    let current_total_stages: u8 = req.total_stages;
 
     {
-        let (req, hop_ctx, active_secret) = tokio::select! {
-            biased;
-            _ = wait_for_epoch_advance(&mut epoch_rx, session_epoch) => {
-                session_lease.mark_revoked();
-                channel.shutdown().await;
-                warn!(peer = %peer_addr, session_epoch = session_epoch, "Session revoked by cluster key rotation during handshake");
-                return Ok(());
-            }
-            res = recv_verified_hop_request(&mut channel, &key_state, &local_worker_id) => match res {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(peer = %peer_addr, error = %e, "🚨 Rejected encrypted HandshakeRequest");
-                    reject_and_close(&mut channel, e.to_string()).await;
-                    return Ok(());
-                }
-            }
-        };
-
-        current_stage_index = req.stage_index;
-        current_total_stages = req.total_stages;
-
         info!(
             peer = %peer_addr,
             remote_id = %channel.remote_peer_id(),
@@ -2377,6 +2512,270 @@ mod tests_worker_auth {
     }
 
     static WORKER_AUTH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn accept_pending_for_test(
+        listener: &TcpListener,
+        semaphore: &Arc<Semaphore>,
+        timeout: Duration,
+    ) -> PendingWorkerConnection {
+        let (socket, peer_addr) = listener.accept().await.unwrap();
+        PendingWorkerConnection::try_admit(socket, peer_addr, semaphore, timeout)
+            .expect("expected an available admission slot")
+    }
+
+    async fn next_admission_succeeds(listener: &TcpListener, semaphore: &Arc<Semaphore>) {
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let pending = accept_pending_for_test(listener, semaphore, Duration::from_secs(2)).await;
+        drop(pending);
+    }
+
+    #[tokio::test]
+    async fn test_worker_preauth_admission_is_bounded() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _first_client = TcpStream::connect(addr).await.unwrap();
+        let pending = accept_pending_for_test(&listener, &semaphore, Duration::from_secs(5)).await;
+        assert_eq!(
+            semaphore.available_permits(),
+            0,
+            "the held pending connection must occupy the only slot"
+        );
+
+        let mut overflow_client = TcpStream::connect(addr).await.unwrap();
+        let (overflow_socket, overflow_peer) = listener.accept().await.unwrap();
+        assert!(
+            PendingWorkerConnection::try_admit(
+                overflow_socket,
+                overflow_peer,
+                &semaphore,
+                Duration::from_secs(5),
+            )
+            .is_none(),
+            "a full admission budget must reject without waiting"
+        );
+
+        // The rejected socket is dropped before any task is spawned, so the
+        // peer observes an immediate close.
+        let mut buf = [0u8; 1];
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), overflow_client.read(&mut buf)).await;
+        match read {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            other => panic!("expected an immediately closed socket, got {other:?}"),
+        }
+
+        drop(pending);
+        assert_eq!(semaphore.available_permits(), 1);
+        next_admission_succeeds(&listener, &semaphore).await;
+    }
+
+    #[tokio::test]
+    async fn test_worker_preauth_deadline_covers_both_phases() {
+        for phase in ["amsh", "hop"] {
+            let secret = "worker-preauth-deadline-secret";
+            let key_state = Arc::new(ClusterKeyState::new(secret));
+            let semaphore = Arc::new(Semaphore::new(1));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_ks = key_state.clone();
+            let server_sem = semaphore.clone();
+
+            let server = tokio::spawn(async move {
+                let pending =
+                    accept_pending_for_test(&listener, &server_sem, Duration::from_millis(150))
+                        .await;
+                verify_worker_preauth(pending, &server_ks, "worker-preauth").await
+            });
+
+            let sock = TcpStream::connect(addr).await.unwrap();
+            let _client = if phase == "hop" {
+                // Finish AMSH, then leave the encrypted hop request pending.
+                Some(
+                    SecureTcpChannel::connect_with_config(
+                        sock,
+                        secret,
+                        "coordinator-1",
+                        &[],
+                        &HashMap::new(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+            } else {
+                // Leave the initial AMSH read pending.
+                None
+            };
+
+            let result = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("pre-auth must finish at the admission deadline")
+                .expect("server task must not panic");
+            let err = match result {
+                Ok(_) => panic!("the pending phase must hit the deadline"),
+                Err(e) => e,
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains("timeout") || message.contains("timed out"),
+                "phase {phase} produced unexpected error: {message}"
+            );
+            assert_eq!(
+                semaphore.available_permits(),
+                1,
+                "phase {phase} must return the admission slot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_worker_preauth_slot_returns_on_failure_or_cancel() {
+        for mode in ["auth_failure", "disconnect", "cancel"] {
+            let secret = "worker-preauth-failure-secret";
+            let key_state = Arc::new(ClusterKeyState::new(secret));
+            let semaphore = Arc::new(Semaphore::new(1));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            match mode {
+                "auth_failure" => {
+                    let client = tokio::spawn(async move {
+                        let sock = TcpStream::connect(addr).await.unwrap();
+                        SecureTcpChannel::connect_with_config(
+                            sock,
+                            "wrong-secret",
+                            "coordinator-1",
+                            &[],
+                            &HashMap::new(),
+                        )
+                        .await
+                    });
+                    let pending =
+                        accept_pending_for_test(&listener, &semaphore, Duration::from_secs(5))
+                            .await;
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        verify_worker_preauth(pending, &key_state, "worker-preauth"),
+                    )
+                    .await
+                    .expect("authentication failure must not hang");
+                    assert!(result.is_err());
+                    let _ = client.await;
+                }
+                "disconnect" => {
+                    let client = tokio::spawn(async move {
+                        let sock = TcpStream::connect(addr).await.unwrap();
+                        drop(sock);
+                    });
+                    let pending =
+                        accept_pending_for_test(&listener, &semaphore, Duration::from_secs(5))
+                            .await;
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        verify_worker_preauth(pending, &key_state, "worker-preauth"),
+                    )
+                    .await
+                    .expect("disconnect must not hang");
+                    assert!(result.is_err());
+                    client.await.unwrap();
+                }
+                "cancel" => {
+                    let client =
+                        tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+                    let pending =
+                        accept_pending_for_test(&listener, &semaphore, Duration::from_secs(30))
+                            .await;
+                    let preauth = verify_worker_preauth(pending, &key_state, "worker-preauth");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        res = preauth => panic!(
+                            "cancelled pre-auth completed unexpectedly: {}",
+                            res.is_ok()
+                        ),
+                    }
+                    let _client = client.await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(
+                semaphore.available_permits(),
+                1,
+                "mode {mode} must return the admission slot"
+            );
+            next_admission_succeeds(&listener, &semaphore).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_worker_preauth_slot_returns_after_verification() {
+        use aeromesh_core::compute_hop_init_proof;
+
+        let secret = "worker-preauth-verified-secret";
+        let key_state = Arc::new(ClusterKeyState::new(secret));
+        let epoch = key_state.epoch();
+        let semaphore = Arc::new(Semaphore::new(1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_ks = key_state.clone();
+        let server_sem = semaphore.clone();
+
+        let server = tokio::spawn(async move {
+            let pending =
+                accept_pending_for_test(&listener, &server_sem, Duration::from_secs(5)).await;
+            verify_worker_preauth(pending, &server_ks, "worker-preauth").await
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let mut client = SecureTcpChannel::connect_with_config(
+            sock,
+            secret,
+            "coordinator-1",
+            &[],
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut req = sample_handshake(1, 2);
+        req.initiator_peer_id = "coordinator-1".to_string();
+        req.expected_responder_peer_id = "worker-preauth".to_string();
+        let ctx = HopAuthContext {
+            session_id: req.session_id,
+            hop_index: req.hop_index,
+            initiator_peer_id: req.initiator_peer_id.clone(),
+            expected_responder_peer_id: "worker-preauth".to_string(),
+            canonical_target_addr: req.canonical_target_addr.clone(),
+            layer_start: req.worker_layer_start,
+            layer_end: req.worker_layer_end,
+            key_epoch: epoch,
+        };
+        req.auth_token = compute_hop_init_proof(
+            secret,
+            &ctx,
+            &client.req_binding_token(),
+            &req.initiator_nonce,
+        );
+        client.write_handshake_request(&req).await.unwrap();
+
+        let verified = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("verified handshake must finish")
+            .expect("server task must not panic")
+            .expect("valid peer must pass pre-authentication");
+
+        assert_eq!(verified.req.session_id, req.session_id);
+        assert_eq!(verified.channel.remote_peer_id(), "coordinator-1");
+        assert_eq!(verified.session_lease.session_epoch(), epoch);
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "the slot must return once the hop proof verifies"
+        );
+    }
 
     #[tokio::test]
     async fn test_pipeline_stage_relay_isolates_hop_tokens_and_avoids_static_digest() {
