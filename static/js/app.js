@@ -2599,52 +2599,47 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     const overlay = document.createElement('div');
     overlay.id = 'aeromesh-role-modal';
-    overlay.style.cssText = [
-      'position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;',
-      'background:rgba(6,8,12,0.88);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);padding:20px;'
-    ].join('');
-
     overlay.innerHTML = `
-      <div style="width:100%;max-width:860px;background:#16161a;border:1px solid rgba(255,255,255,0.14);border-radius:20px;padding:26px;box-shadow:0 28px 70px rgba(0,0,0,0.85);color:#f4f4f6;display:flex;flex-direction:column;gap:18px;max-height:92vh;overflow-y:auto;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-          <div style="display:flex;align-items:center;gap:12px;">
-            <img src="/static/img/aeromesh_emblem.png" onerror="this.src='/static/img/logo_emblem.png'" style="width:40px;height:40px;object-fit:contain;">
-            <div>
-              <h2 style="font-size:19px;font-weight:700;margin:0;color:#fff;">AeroMESH Unified Node Control Center</h2>
-              <div style="font-size:12.5px;color:#a1a1aa;" id="rm-hw-summary">Loading hardware summary...</div>
-            </div>
+      <div class="rm-shell" role="dialog" aria-labelledby="rm-heading">
+        <header class="rm-masthead">
+          <h2 id="rm-heading" class="rm-wordmark">AeroMesh</h2>
+          <div id="rm-hw-summary" class="rm-telemetry"><span class="rm-chip">Loading hardware summary...</span></div>
+        </header>
+        <div class="rm-dashboard">
+          <div class="rm-actions">
+            <button id="rm-close-btn" class="rm-pill rm-pill-blue" type="button">Enter Studio <i data-lucide="arrow-right" aria-hidden="true"></i></button>
+            <button id="rm-stop-btn" class="rm-pill rm-pill-stop" type="button" hidden><i data-lucide="square" aria-hidden="true"></i> Stop Active Node</button>
           </div>
-          <div style="display:flex;gap:8px;">
-            <button id="rm-stop-btn" class="clay-btn" style="padding:7px 14px;font-size:12px;color:#ff4756;border-color:rgba(255,71,86,0.4);display:none;align-items:center;gap:6px;"><i data-lucide="square" style="width: 12px; height: 12px;"></i><span>Stop Active Node</span></button>
-            <button id="rm-close-btn" class="clay-btn" style="padding:7px 14px;font-size:12px;border-color:rgba(26,136,255,0.45);color:#1a88ff;display:inline-flex;align-items:center;gap:6px;"><span>Enter Studio</span><i data-lucide="arrow-right" style="width: 13px; height: 13px;"></i></button>
-          </div>
-        </div>
 
-        <div style="display:grid;grid-template-columns:1fr 1.4fr;gap:14px;background:#121214;padding:14px 16px;border-radius:14px;border:1px solid rgba(255,255,255,0.08);">
-          <div>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <label style="font-size:11px;font-weight:700;color:#1a88ff;text-transform:uppercase;">1. Select Local GGUF Model</label>
-              <button id="rm-open-hub-btn" class="clay-btn" style="padding:3px 10px;font-size:11px;display:inline-flex;align-items:center;gap:5px;color:#1a88ff;"><i data-lucide="hard-drive-download" style="width: 11px; height: 11px;"></i><span>Install / Add Models</span></button>
+        <div class="rm-setup">
+          <section class="rm-setup-section">
+            <div class="rm-section-head">
+              <label class="rm-section-label" for="rm-model-select"><span class="rm-step" aria-hidden="true">1.</span> Select Local GGUF Model</label>
+              <button id="rm-open-hub-btn" class="rm-pill rm-pill-blue" type="button">Install / Add Models</button>
             </div>
-            <select id="rm-model-select" style="width:100%;margin-top:6px;padding:9px 12px;border-radius:10px;background:#18181b;color:#fff;border:1px solid rgba(255,255,255,0.16);font-size:13px;"></select>
-            <div style="font-size:11.5px;color:#16c456;margin-top:6px;" id="rm-img-model-label"></div>
-          </div>
-          <div>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-              <label style="font-size:11px;font-weight:700;color:#16c456;text-transform:uppercase;">2. Wi-Fi &amp; Tailscale Workers (:50052)</label>
-              <div style="display:flex;gap:6px;">
-                <button id="rm-open-pair-btn" class="clay-btn" style="padding:3px 10px;font-size:11px;display:inline-flex;align-items:center;gap:5px;color:#16c456;border-color:rgba(22,196,86,0.4);"><i data-lucide="link-2" style="width: 11px; height: 11px;"></i><span>Pair New PC</span></button>
-                <button id="rm-rescan-btn" class="clay-btn" style="padding:3px 10px;font-size:11px;display:inline-flex;align-items:center;gap:5px;"><i data-lucide="refresh-cw" style="width: 11px; height: 11px;"></i><span>Rescan</span></button>
+            <div class="rm-section-body">
+              <select id="rm-model-select" class="rm-field"></select>
+              <div id="rm-img-model-label" class="rm-model-ready"></div>
+            </div>
+          </section>
+          <section class="rm-setup-section rm-workers" aria-labelledby="rm-worker-heading">
+            <div class="rm-section-head">
+              <h3 id="rm-worker-heading" class="rm-section-label"><span class="rm-step" aria-hidden="true">2.</span> Wi-Fi &amp; Tailscale Workers (:50052)</h3>
+              <div class="rm-actions">
+                <button id="rm-open-pair-btn" class="rm-pill rm-pill-green" type="button">Pair New PC</button>
+                <button id="rm-rescan-btn" class="rm-pill" type="button">Rescan</button>
               </div>
             </div>
-            <div id="rm-peers-list" style="margin-top:6px;font-size:12px;color:#a1a1aa;max-height:60px;overflow-y:auto;">Ready to scan</div>
-            <input id="rm-custom-peers" type="text" placeholder="Or enter worker IP:50052 (comma-separated)..." style="width:100%;margin-top:6px;padding:7px 10px;border-radius:8px;background:#18181b;color:#fff;border:1px solid rgba(255,255,255,0.14);font-size:12px;">
-          </div>
+            <div class="rm-section-body">
+              <div id="rm-peers-list" aria-live="polite">Ready to scan</div>
+              <input id="rm-custom-peers" class="rm-field" type="text" aria-label="Worker addresses" placeholder="Or enter worker IP:50052 (comma-separated)...">
+            </div>
+          </section>
         </div>
 
         <div id="rm-preflight-bar" class="rm-preflight-bar" style="display:none;">
-          <div id="rm-preflight-text" style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;"></div>
-          <div id="rm-preflight-actions" style="display:flex;align-items:center;gap:8px;flex-shrink:0;"></div>
+          <div id="rm-preflight-text"></div>
+          <div id="rm-preflight-actions" class="rm-actions"></div>
         </div>
 
         <div id="rm-vram-fit-bar" class="rm-vram-fit-bar" style="display:none;">
@@ -2655,38 +2650,37 @@ window.getApiUrl = window.getApiUrl || function(path) {
                 <input type="checkbox" id="rm-auto-layers-chk" checked>
                 <span>Auto-Split <code id="rm-auto-layers-code"></code></span>
               </label>
-              <button id="rm-open-planner-btn" class="mh-btn mh-btn-ghost mh-btn-sm" type="button">Full Planner</button>
+              <button id="rm-open-planner-btn" class="rm-pill" type="button">Full Planner</button>
             </div>
           </div>
           <div id="rm-split-mini" class="rm-split-mini"></div>
         </div>
 
-        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;">
-          <div class="suggestion-card" id="rm-card-auto" style="cursor:pointer;border:1px solid rgba(26,136,255,0.45);background:rgba(26,136,255,0.08);">
-            <div class="suggestion-tag" style="color:#1a88ff;display:inline-flex;align-items:center;gap:6px;"><i data-lucide="server" style="width: 13px; height: 13px;"></i><span>ROLE 1 • COORDINATOR + UI</span></div>
-            <div style="font-weight:700;font-size:15px;color:#fff;margin:2px 0;">Start as Coordinator</div>
-            <div style="font-size:12px;color:#a1a1aa;line-height:1.45;">Runs Stage 1 (lower layers), connects to discovered Wi-Fi/Tailscale Workers, and opens the Chat + Image Studio.</div>
-          </div>
-
-          <div class="suggestion-card" id="rm-card-worker" style="cursor:pointer;border:1px solid rgba(255,159,10,0.45);background:rgba(255,159,10,0.08);">
-            <div class="suggestion-tag" style="color:#ff9f0a;display:inline-flex;align-items:center;gap:6px;"><i data-lucide="zap" style="width: 13px; height: 13px;"></i><span>ROLE 2 • WORKER NODE (:50052)</span></div>
-            <div style="font-weight:700;font-size:15px;color:#fff;margin:2px 0;">Start as Worker Node</div>
-            <div style="font-size:12px;color:#a1a1aa;line-height:1.45;">Turns this laptop into a dedicated GPU Worker listening on port 50052 with live packet &amp; VRAM telemetry.</div>
-          </div>
-
-          <div class="suggestion-card" id="rm-card-all" style="cursor:pointer;border:1px solid rgba(22,196,86,0.45);background:rgba(22,196,86,0.08);">
-            <div class="suggestion-tag" style="color:#16c456;display:inline-flex;align-items:center;gap:6px;"><i data-lucide="network" style="width: 13px; height: 13px;"></i><span>ROLE 3 • FULL LOCAL MESH</span></div>
-            <div style="font-weight:700;font-size:15px;color:#fff;margin:2px 0;">Start Full Local Mesh</div>
-            <div style="font-size:12px;color:#a1a1aa;line-height:1.45;">Starts both Worker (:50052) + Coordinator (:8080) on this PC via in-process local mesh (no network hop) and enters Studio.</div>
-          </div>
+        <div class="rm-role-grid">
+          <button class="rm-role-card" id="rm-card-auto" type="button" aria-labelledby="rm-role-coordinator" aria-describedby="rm-role-coordinator-desc">
+            <span class="rm-role-tag"><i data-lucide="server" aria-hidden="true"></i> Role 1 • Coordinator + UI</span>
+            <strong id="rm-role-coordinator">Start as Coordinator</strong>
+            <span id="rm-role-coordinator-desc">Runs Stage 1 (lower layers), connects to discovered Wi-Fi/Tailscale Workers, and opens the Chat + Image Studio.</span>
+          </button>
+          <button class="rm-role-card" id="rm-card-worker" type="button" aria-labelledby="rm-role-worker" aria-describedby="rm-role-worker-desc">
+            <span class="rm-role-tag"><i data-lucide="zap" aria-hidden="true"></i> Role 2 • Worker Node (:50052)</span>
+            <strong id="rm-role-worker">Start as Worker Node</strong>
+            <span id="rm-role-worker-desc">Turns this laptop into a dedicated GPU Worker listening on port 50052 with live packet &amp; VRAM telemetry.</span>
+          </button>
+          <button class="rm-role-card" id="rm-card-all" type="button" aria-labelledby="rm-role-mesh" aria-describedby="rm-role-mesh-desc">
+            <span class="rm-role-tag"><i data-lucide="network" aria-hidden="true"></i> Role 3 • Full Local Mesh</span>
+            <strong id="rm-role-mesh">Start Full Local Mesh</strong>
+            <span id="rm-role-mesh-desc">Starts both Worker (:50052) and Coordinator (:8080) on this PC via in-process local mesh and enters Studio.</span>
+          </button>
         </div>
 
-        <div style="background:#0c0c0e;border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:12px 14px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <span style="font-size:12px;font-weight:700;color:#1a88ff;font-family:monospace;" id="rm-console-title">NODE STATUS: IDLE — Click one of the 3 Role Cards above to launch!</span>
-            <span style="font-size:11px;color:#16c456;font-family:monospace;font-weight:700;" id="rm-active-role-badge">Role: IDLE</span>
+        <section class="rm-console" aria-label="Node console">
+          <div class="rm-console-head">
+            <span id="rm-console-title" role="status">NODE STATUS: IDLE — Click one of the 3 Role Cards above to launch!</span>
+            <span id="rm-active-role-badge" class="rm-role-status">Role: IDLE</span>
           </div>
-          <pre id="rm-live-logs" style="height:140px;overflow-y:auto;font-family:'JetBrains Mono',monospace;font-size:11.5px;color:#d4d4d8;margin:0;white-space:pre-wrap;line-height:1.45;">[AeroMesh Studio] Ready. Select your model above and click a Role Card to launch.</pre>
+          <pre id="rm-live-logs" tabindex="0" aria-label="Live node logs">[AeroMesh Studio] Ready. Select your model above and click a Role Card to launch.</pre>
+        </section>
         </div>
       </div>
     `;
@@ -2758,7 +2752,6 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
     const peersCsv = (customInput && customInput.value) ? customInput.value.trim() : '';
     const esc = window.escapeHtml || ((v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
-    const colors = ['#2563eb', '#0d9488', '#7c3aed', '#d97706', '#059669', '#db2777'];
 
     try {
       const resp = await fetch(window.getApiUrl('/api/cluster/fit/plan'), {
@@ -2804,12 +2797,12 @@ window.getApiUrl = window.getApiUrl || function(path) {
         }
       }
 
-      miniEl.innerHTML = stages.map((st, idx) => {
-        const pct = Math.max(8, Math.min(100, Number(st.share_percent || 0)));
-        const bg = colors[idx % colors.length];
+      miniEl.innerHTML = stages.filter(st => Number(st.share_percent) > 0).map(st => {
+        const rawShare = Number(st.share_percent);
+        const share = Number.isFinite(rawShare) ? Math.min(100, Math.max(0, rawShare)) : 0;
         const ramTag = Number(st.ram_layers || 0) > 0 ? ` +${st.ram_layers}L RAM` : '';
         const txt = `${st.node_name} L${st.layer_range || '-'} (${Math.round(Number(st.vram_percent || 0))}% VRAM${ramTag})`;
-        return `<div class="rm-split-mini-seg" style="width:${pct}%;background-color:${bg};" title="${esc(txt)}">${esc(txt)}</div>`;
+        return `<div class="rm-split-mini-seg" style="--rm-share:${share}" title="${esc(txt)}" aria-label="${esc(txt)}"><span>${esc(txt)}</span></div>`;
       }).join('');
     } catch (_) {
       bar.style.display = 'none';
@@ -2993,11 +2986,11 @@ window.getApiUrl = window.getApiUrl || function(path) {
       const d = await r.json();
       const peers = d.discovered_workers || [];
       if (peers.length === 0) {
-        if (listEl) listEl.innerHTML = '<span style="color:#71717a;">0 remote workers on :50052 (use Role 3 for Single-PC Mesh, or start Role 2 on another laptop).</span>';
+        if (listEl) listEl.textContent = '0 remote workers on :50052 (use Role 3 for Single-PC Mesh, or start Role 2 on another laptop).';
       } else {
         const esc = window.escapeHtml || ((v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
         if (listEl) {
-          listEl.innerHTML = peers.map(p => `<div style="color:#16c456;font-family:monospace;">✔ ${esc(p.endpoint)} (${esc(p.type)} • ${esc(p.rtt_ms)}ms)</div>`).join('');
+          listEl.innerHTML = peers.map(p => `<div class="rm-peer">✔ ${esc(p.endpoint)} (${esc(p.type)} • ${esc(p.rtt_ms)}ms)</div>`).join('');
         }
         if (customInput && !customInput.value.trim()) {
           customInput.value = peers.map(p => p.endpoint).join(',');
@@ -3018,25 +3011,53 @@ window.getApiUrl = window.getApiUrl || function(path) {
       const hw = document.getElementById('rm-hw-summary');
       if (hw) {
         const esc = window.escapeHtml || ((v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
-        const fpBadge = st.cluster_fingerprint ? ` &bull; Cluster Key: <code style="color:#f59e0b;">${esc(st.cluster_fingerprint)}</code>` : '';
-        hw.innerHTML = `GPU: <strong style="color:#fff;">${esc(st.gpu || 'CPU / Integrated GPU')}</strong> &bull; Wi-Fi IP: <code style="color:#1a88ff;">${esc(st.wifi_ip || '127.0.0.1')}:50052</code> &bull; Tailscale IP: <code style="color:#16c456;">${esc(st.tailscale_ip || 'Local')}:50052</code>${fpBadge}`;
+        const hwInfo = st.hardware && typeof st.hardware === 'object' ? st.hardware : {};
+        const gpuName = String(hwInfo.gpu_name || '').trim();
+        const vramMb = Number(hwInfo.vram_total_mb || 0);
+        const fullGpu = String(st.gpu || 'CPU / Integrated GPU');
+        let compactGpu = fullGpu;
+        if (gpuName && gpuName !== 'CPU Only') {
+          if (vramMb > 0) {
+            const vramGb = (vramMb / 1024).toFixed(1).replace(/\.0$/, '');
+            compactGpu = `${gpuName} (${vramGb} GB)`;
+          } else {
+            compactGpu = gpuName;
+          }
+        }
+        const wifi = `${esc(st.wifi_ip || '127.0.0.1')}:50052`;
+        const tailscale = st.tailscale_ip && st.tailscale_ip !== 'Not Connected' ? `${esc(st.tailscale_ip)}:50052` : 'Not connected';
+        hw.innerHTML = `
+          <span class="rm-chip rm-chip-host">GPU: <strong title="${esc(fullGpu)}">${esc(compactGpu)}</strong> <span class="rm-chip-sep" aria-hidden="true">•</span> Wi-Fi: <code>${wifi}</code></span>
+          ${st.cluster_fingerprint ? `<span class="rm-chip rm-chip-key">Cluster Key: <code>${esc(st.cluster_fingerprint)}</code></span>` : ''}
+          <span class="rm-chip rm-chip-secondary">Tailscale: <code>${tailscale}</code></span>
+        `;
       }
 
       const sel = document.getElementById('rm-model-select');
       const models = Array.isArray(st.models) ? st.models : [];
       if (sel) {
+        const hasPlaceholder = models.length === 0;
+        const targetValues = hasPlaceholder ? [''] : models;
         const currentValues = Array.from(sel.options).map((o) => o.value);
-        const listChanged = currentValues.length !== models.length || currentValues.some((v, idx) => v !== models[idx]);
+        const listChanged = currentValues.length !== targetValues.length || currentValues.some((v, idx) => v !== targetValues[idx]);
         if (listChanged) {
           const prev = sel.value;
           sel.innerHTML = '';
-          models.forEach(m => {
-            const opt = document.createElement('option');
-            opt.value = m;
-            opt.textContent = m;
-            if (m === prev || (!prev && m === 'test.gguf')) opt.selected = true;
-            sel.appendChild(opt);
-          });
+          if (hasPlaceholder) {
+            const emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.textContent = 'No local GGUF models — click Install / Add Models';
+            emptyOpt.selected = true;
+            sel.appendChild(emptyOpt);
+          } else {
+            models.forEach(m => {
+              const opt = document.createElement('option');
+              opt.value = m;
+              opt.textContent = m;
+              if (m === prev || (!prev && m === 'test.gguf')) opt.selected = true;
+              sel.appendChild(opt);
+            });
+          }
         }
       }
 
@@ -3050,20 +3071,31 @@ window.getApiUrl = window.getApiUrl || function(path) {
 
       const logsEl = document.getElementById('rm-live-logs');
       if (logsEl && Array.isArray(st.logs) && st.logs.length > 0) {
-        logsEl.textContent = st.logs.join('\n');
-        logsEl.scrollTop = logsEl.scrollHeight;
+        const atBottom = (logsEl.scrollHeight - logsEl.scrollTop - logsEl.clientHeight) <= 16;
+        const prevTop = logsEl.scrollTop;
+        const nextText = st.logs.join('\n');
+        if (logsEl.textContent !== nextText) {
+          logsEl.textContent = nextText;
+          logsEl.scrollTop = atBottom ? logsEl.scrollHeight : prevTop;
+        }
       }
 
       const badge = document.getElementById('rm-active-role-badge');
       const title = document.getElementById('rm-console-title');
       const stopBtn = document.getElementById('rm-stop-btn');
-      if (badge) badge.textContent = `Role: ${(st.role || 'idle').toUpperCase()}`;
-      if (stopBtn) stopBtn.style.display = st.running ? 'inline-flex' : 'none';
+      const status = st.running ? 'active' : 'idle';
+      const roleLabel = (st.role || 'idle').toUpperCase();
+      if (badge) {
+        badge.textContent = `Role: ${roleLabel}`;
+        badge.dataset.state = status;
+      }
+      if (stopBtn) stopBtn.hidden = !st.running;
       if (title) {
+        title.dataset.state = status;
         if (st.role === 'worker' && st.running) {
           title.textContent = `[ACTIVE] WORKER NODE ACTIVE ON PORT 50052 — Share IP ${st.tailscale_ip !== 'Not Connected' ? st.tailscale_ip : st.wifi_ip}:50052`;
         } else if (st.running) {
-          title.textContent = `[ACTIVE] ${st.role.toUpperCase()} RUNNING — Click 'Enter Studio' at top right`;
+          title.textContent = `[ACTIVE] ${roleLabel} RUNNING — Select Enter Studio to continue`;
         } else {
           title.textContent = 'NODE STATUS: IDLE — Click one of the 3 Role Cards above to launch!';
         }
@@ -3103,7 +3135,10 @@ window.getApiUrl = window.getApiUrl || function(path) {
     }
     const title = document.getElementById('rm-console-title');
     const layerNote = layers ? ` [--layers ${layers}]` : '';
-    if (title) title.textContent = `⏳ Starting ${role.toUpperCase()} (${model}${layerNote})... Watch live logs below:`;
+    if (title) {
+      title.dataset.state = 'starting';
+      title.textContent = `⏳ Starting ${role.toUpperCase()} (${model}${layerNote})... Watch live logs below:`;
+    }
 
     try {
       startLogPolling();
@@ -3139,7 +3174,10 @@ window.getApiUrl = window.getApiUrl || function(path) {
         }
       }
     } catch (e) {
-      if (title) title.textContent = `❌ Error starting role: ${e.message || e}`;
+      if (title) {
+        title.dataset.state = 'error';
+        title.textContent = `❌ Error starting role: ${e.message || e}`;
+      }
     }
   }
 
