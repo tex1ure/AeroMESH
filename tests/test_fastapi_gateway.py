@@ -260,7 +260,7 @@ def test_filter_headers_preserves_duplicates():
 # ---------------------------------------------------------------------------
 # Security: gateway access control
 # ---------------------------------------------------------------------------
-def _make_request(client_host, headers=None, body=b""):
+def _make_request(client_host, headers=None, body=b"", *, receive=None):
     """Builds a bare Starlette Request with a chosen client address.
 
     `TestClient` always reports the host as `testclient`, so a transport-level
@@ -268,7 +268,8 @@ def _make_request(client_host, headers=None, body=b""):
     directly with a synthetic scope is the reliable way to cover it.
 
     A `receive` channel is provided so `await request.body()` works too, which
-    lets the same helper drive `proxy_request`.
+    lets the same helper drive `proxy_request`. Tests may pass their own
+    `receive` callback to control chunking and count deliveries.
     """
     from starlette.requests import Request
 
@@ -290,14 +291,37 @@ def _make_request(client_host, headers=None, body=b""):
         "scheme": "http",
     }
 
-    messages = [{"type": "http.request", "body": body, "more_body": False}]
+    if receive is None:
+        messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if messages:
+                return messages.pop(0)
+            return {"type": "http.disconnect"}
+
+    return Request(scope, receive)
+
+
+def _chunked_receive(chunks, calls=None):
+    """Builds an ASGI receive callback that delivers `chunks` in order.
+
+    Appends one entry to `calls` per delivery so tests can prove the reader
+    stops at the chunk that crosses the limit instead of draining the stream.
+    """
+    messages = [
+        {"type": "http.request", "body": chunk, "more_body": True}
+        for chunk in chunks
+    ]
+    messages.append({"type": "http.request", "body": b"", "more_body": False})
 
     async def receive():
+        if calls is not None:
+            calls.append(1)
         if messages:
             return messages.pop(0)
         return {"type": "http.disconnect"}
 
-    return Request(scope, receive)
+    return receive
 
 
 @pytest.mark.parametrize("configured_key", ["", "s3cret"])
@@ -396,6 +420,141 @@ def test_oversized_body_is_rejected(client, monkeypatch):
     response = client.post("/api/chat/stream", json={"messages": [{"role": "user", "content": "x" * 500}]})
     assert response.status_code == 413
     assert response.json()["detail"]["error"]["code"] == "payload_too_large"
+
+
+def test_read_body_limited_rejects_declared_oversize_before_receive(monkeypatch):
+    """A declared Content-Length over the cap is refused without reading."""
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+    calls = []
+    request = _make_request(
+        "127.0.0.1",
+        {"Content-Length": "9"},
+        receive=_chunked_receive([b"x" * 9], calls),
+    )
+
+    with pytest.raises(gateway_app.HTTPException) as exc:
+        asyncio.run(gateway_app.read_body_limited(request))
+
+    assert exc.value.status_code == 413
+    error = exc.value.detail["error"]
+    assert error["code"] == "payload_too_large"
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] is None
+    assert error["message"] == "Request body exceeds 8 bytes"
+    assert calls == []
+
+
+def test_read_body_limited_stops_at_first_overflow(monkeypatch):
+    """A headerless stream is refused on the chunk that crosses the cap."""
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+    calls = []
+    request = _make_request(
+        "127.0.0.1",
+        receive=_chunked_receive([b"abc", b"def", b"ghi", b"jkl"], calls),
+    )
+
+    with pytest.raises(gateway_app.HTTPException) as exc:
+        asyncio.run(gateway_app.read_body_limited(request))
+
+    assert exc.value.status_code == 413
+    assert exc.value.detail["error"]["code"] == "payload_too_large"
+    # The third chunk crosses the cap; the fourth is never requested.
+    assert len(calls) == 3
+
+
+def test_read_body_limited_accepts_exact_limit_and_empty(monkeypatch):
+    """A body exactly at the cap survives chunking; an empty body is empty."""
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+    request = _make_request(
+        "127.0.0.1",
+        receive=_chunked_receive([b"abc", b"de", b"fgh"]),
+    )
+    assert asyncio.run(gateway_app.read_body_limited(request)) == b"abcdefgh"
+
+    empty = _make_request("127.0.0.1")
+    assert asyncio.run(gateway_app.read_body_limited(empty)) == b""
+
+
+def test_read_body_limited_disconnect_propagates(monkeypatch):
+    """A disconnect before completion propagates even when bytes fit the cap."""
+    from starlette.requests import ClientDisconnect
+
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    request = _make_request("127.0.0.1", receive=receive)
+
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(gateway_app.read_body_limited(request))
+
+
+class TrackingBackend(MockBackendClient):
+    """Records upstream request construction and sending for proxy tests."""
+
+    def __init__(self):
+        super().__init__()
+        self.built = []
+        self.sent = []
+
+    def build_request(self, **kwargs):
+        self.built.append(kwargs)
+        return kwargs
+
+    async def send(self, request, stream=False):
+        self.sent.append(request)
+        return self._get
+
+
+def test_proxy_request_body_limit_blocks_upstream(monkeypatch):
+    """The proxy raises 413 before any upstream request is built or sent."""
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+    backend = TrackingBackend()
+    monkeypatch.setattr(gateway_app, "get_backend_client", lambda: backend)
+    request = _make_request(
+        "127.0.0.1",
+        receive=_chunked_receive([b"abc", b"def", b"ghi"]),
+    )
+
+    with pytest.raises(gateway_app.HTTPException) as exc:
+        asyncio.run(gateway_app.proxy_request(request, "/api/test"))
+
+    assert exc.value.status_code == 413
+    assert exc.value.detail["error"]["code"] == "payload_too_large"
+    assert backend.built == []
+    assert backend.sent == []
+
+
+def test_proxy_request_body_at_limit_is_forwarded(monkeypatch):
+    """A body exactly at the cap reaches the backend in order."""
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+    backend = TrackingBackend()
+    monkeypatch.setattr(gateway_app, "get_backend_client", lambda: backend)
+    request = _make_request(
+        "127.0.0.1",
+        receive=_chunked_receive([b"abc", b"de", b"fgh"]),
+    )
+
+    response = asyncio.run(gateway_app.proxy_request(request, "/api/test"))
+
+    assert response.status_code == 200
+    assert len(backend.sent) == 1
+    assert backend.sent[0]["content"] == b"abcdefgh"
+
+
+def test_read_json_body_within_limit(monkeypatch):
+    """JSON bodies are parsed after the bounded read, empty or chunked."""
+    monkeypatch.setattr(gateway_app, "MAX_REQUEST_BYTES", 8)
+
+    empty = _make_request("127.0.0.1")
+    assert asyncio.run(gateway_app._read_json_body(empty)) == {}
+
+    request = _make_request(
+        "127.0.0.1",
+        receive=_chunked_receive([b'{"a":', b"1}"]),
+    )
+    assert asyncio.run(gateway_app._read_json_body(request)) == {"a": 1}
 
 
 def test_invalid_json_returns_400(client):

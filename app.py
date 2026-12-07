@@ -793,29 +793,34 @@ PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 async def read_body_limited(request: Request) -> bytes:
     """Reads the request body, rejecting anything over MAX_REQUEST_BYTES.
 
-    Raises HTTPException(413) rather than buffering an unbounded body.
+    The limit is enforced as chunks arrive rather than after buffering the
+    whole body, so an oversized upload is refused without retaining it.
+    Raises HTTPException(413) as soon as a chunk would cross the cap.
     """
-    declared = request.headers.get("content-length")
-    if declared is not None:
-        try:
-            if int(declared) > MAX_REQUEST_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail={"error": {"message": f"Request body exceeds {MAX_REQUEST_BYTES} bytes",
-                                      "type": "invalid_request_error", "param": None,
-                                      "code": "payload_too_large"}},
-                )
-        except ValueError:
-            pass
-    body = await request.body()
-    if len(body) > MAX_REQUEST_BYTES:
-        raise HTTPException(
+    limit = MAX_REQUEST_BYTES
+
+    def payload_too_large() -> HTTPException:
+        return HTTPException(
             status_code=413,
-            detail={"error": {"message": f"Request body exceeds {MAX_REQUEST_BYTES} bytes",
+            detail={"error": {"message": f"Request body exceeds {limit} bytes",
                               "type": "invalid_request_error", "param": None,
                               "code": "payload_too_large"}},
         )
-    return body
+
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                raise payload_too_large()
+        except ValueError:
+            pass
+
+    buffer = bytearray()
+    async for chunk in request.stream():
+        if len(chunk) > limit - len(buffer):
+            raise payload_too_large()
+        buffer.extend(chunk)
+    return bytes(buffer)
 
 
 async def proxy_request(request: Request, backend_path: str):
